@@ -8,6 +8,15 @@ See [GitHub Releases](https://github.com/MrAshRhodes/glint/releases) for downloa
 
 ## [Unreleased]
 
+## [1.9.3] - 2026-12-03
+
+### Fixed
+
+- MP4 exports show timed annotations and moving tracked redactions even when the screen recording holds the same frame. ([#135])
+- Copy still puts the image as it looked at the time of copying on the clipboard, but no longer closes the editor over later edits. ([#135])
+- Retrying a failed project save includes edits made since the failed attempt. ([#135])
+- Undoing an annotation style change no longer also reverts a recent style change on a different selection. ([#135])
+
 ## [1.9.2] - 2026-11-11
 
 ### Removed
@@ -298,7 +307,8 @@ First public release.
 - The reusable GlintCore library for capture, rendering, annotations, OCR, and sensitive-information detection.
 - Homebrew cask installation and ad-hoc-signed ZIP and DMG downloads with SHA-256 checksums.
 
-[Unreleased]: https://github.com/MrAshRhodes/glint/compare/v1.9.2...HEAD
+[Unreleased]: https://github.com/MrAshRhodes/glint/compare/v1.9.3...HEAD
+[1.9.3]: https://github.com/MrAshRhodes/glint/compare/v1.9.2...v1.9.3
 [1.9.2]: https://github.com/MrAshRhodes/glint/compare/v1.9.1...v1.9.2
 [1.9.1]: https://github.com/MrAshRhodes/glint/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/MrAshRhodes/glint/compare/v1.8.2...v1.9.0
@@ -322,6 +332,7 @@ First public release.
 [1.0.1]: https://github.com/MrAshRhodes/glint/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/MrAshRhodes/glint/releases/tag/v1.0.0
 [#132]: https://github.com/MrAshRhodes/glint/issues/132
+[#135]: https://github.com/MrAshRhodes/glint/issues/135
 [#3]: https://github.com/MrAshRhodes/glint/pull/3
 [#4]: https://github.com/MrAshRhodes/glint/pull/4
 [#8]: https://github.com/MrAshRhodes/glint/pull/8

@@ -398,6 +398,7 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
         Self.copyRequests += 1
         let request = Self.copyRequests
         let render = model.finalRenderer()
+        let revision = model.editRevision
         let scale = model.preferences.exportScale, backingScale = model.backingScale
         let retry: (EditorWindowController) -> Void = { $0.startCopy(closeAfterSuccess: closeAfterSuccess) }
         return { [self] in
@@ -424,7 +425,9 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
             model.statusMessage = "Copied to clipboard"
             onExported?(nil)
             onImageShared?(image, .copied, backingScale)
-            if closeAfterSuccess, !isClosed, model.preferences.closeAfterCopy { window?.close() }
+            if closeAfterSuccess, !isClosed, model.preferences.closeAfterCopy, model.editRevision == revision {
+                window?.close()
+            }
             return true
         }
     }
@@ -541,19 +544,18 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
     /// Saves the capture with its look and annotations as an editable `.glint` project.
     @objc public func saveAsProject(_ sender: Any?) {
         guard !model.isDesigningPreset else { return }
-        canvas.endEditing()
-        playback?.pause()
-        let project: GlintProject
-        if let makeProject {
-            guard let made = makeProject() else { exportServices.beep(); return }
-            project = made
-        } else {
-            project = GlintProject(state: .screenshot(model.screenshotProjectState()), source: .image(model.image))
-        }
+        guard let project = currentProject() else { exportServices.beep(); return }
         exportServices.chooseProjectDestination(window, model.preferences.saveDirectory) { [weak self] url in
             guard let url else { return }
             MainActor.assumeIsolated { self?.writeProject(project, to: url) }
         }
+    }
+
+    private func currentProject() -> GlintProject? {
+        canvas.endEditing()
+        playback?.pause()
+        if let makeProject { return makeProject() }
+        return GlintProject(state: .screenshot(model.screenshotProjectState()), source: .image(model.image))
     }
 
     /// True while a project is being written. The files it reads (a temporary recording, opened project
@@ -594,8 +596,9 @@ public final class EditorWindowController: NSWindowController, NSWindowDelegate 
                 }
                 let failure = error is ProjectFormatError
                     ? error.localizedDescription : "Couldn't save the project: \(error.localizedDescription)"
-                self.offerRetry(failure: failure) {
-                    $0.writeProject(project, to: url)
+                self.offerRetry(failure: failure) { controller in
+                    guard let latest = controller.currentProject() else { controller.exportServices.beep(); return }
+                    controller.writeProject(latest, to: url)
                 }
             }
         }

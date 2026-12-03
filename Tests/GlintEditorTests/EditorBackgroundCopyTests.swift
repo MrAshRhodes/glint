@@ -118,8 +118,9 @@ struct EditorBackgroundCopyTests {
         #expect(copies == 1)
     }
 
-    @Test func editsAfterACopyStartedDoNotChangeIt() async throws {
+    @Test func editsAfterACopyStartedKeepTheEditorOpenWithoutChangingTheCopy() async throws {
         let f = try EditorFixture(); defer { f.cleanUp() }
+        f.preferences.closeAfterCopy = true
         var services = EditorExportServices()
         var copied: [CGImage] = []
         services.copy = { image, _, _ in copied.append(image); return true }
@@ -128,14 +129,17 @@ struct EditorBackgroundCopyTests {
         let probe = RenderProbe(holding: true)
         defer { probe.release() }
 
-        await startHeldCopy(controller, probe: probe)
-        let width = try controller.model.renderFinal().width
+        var closed = false
+        controller.onClose = { closed = true }
+        let snapshot = try controller.model.renderFinal()
+        await startHeldCopy(controller, probe: probe, closeAfterSuccess: true)
         controller.model.settings.padding = 40
-        #expect(try controller.model.renderFinal().width > width)
+        #expect(try controller.model.renderFinal().width > snapshot.width)
 
         probe.release()
         await controller.finishExports()
-        #expect(copied.map(\.width) == [width])
+        try expectSamePixels(try #require(copied.first), snapshot)
+        #expect(!closed)
     }
 
     @Test func aNewerCopyReplacesOneStillRendering() async throws {
@@ -246,12 +250,13 @@ struct EditorBackgroundCopyTests {
         controller.model.renderer = { _, _, _, _, _, _, _ in throw RenderError.annotationsNotApplied }
 
         controller.startCopy(closeAfterSuccess: false)
+        // Only the frozen copy should fail, not a pending preview that could overwrite its status.
+        controller.model.renderer = EditorModel.compositorRenderer
         await controller.finishExports()
         #expect(copies == 0 && exports == 0 && beeps == 1)
         #expect(controller.model.statusMessage == "Copy failed: \(RenderError.annotationsNotApplied.localizedDescription)")
         let retry = try #require(controller.actions.retryExport)
 
-        controller.model.renderer = EditorModel.compositorRenderer
         retry()
         await controller.finishExports()
         #expect(copies == 1 && exports == 1)
