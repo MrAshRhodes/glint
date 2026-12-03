@@ -296,6 +296,24 @@ struct EditorModelTests {
         #expect(model.annotations == [mosaic, blurred])
     }
 
+    @Test func undoingAStyleChangeLeavesThePreviousSelectionAlone() throws {
+        let f = try EditorFixture(); defer { f.cleanUp() }
+        let model = f.model()
+        let a = model.makeAnnotation(.rectangle(CGRect(x: 0, y: 0, width: 10, height: 10)))
+        let second = model.makeAnnotation(.rectangle(CGRect(x: 20, y: 0, width: 10, height: 10)))
+        model.updateLive([a, second])
+        model.undoManager.groupsByEvent = false
+        for id in [a.id, second.id] {
+            model.selection = [id]
+            model.undoManager.beginUndoGrouping()
+            model.updateStyle(key: "color") { $0.color = .black }
+            model.undoManager.endUndoGrouping()
+        }
+        model.undoManager.undo()
+        #expect(model.annotations.map(\.style.color) == [.black, second.style.color])
+        #expect(model.canUndo)
+    }
+
     @Test func selectedObfuscationWarnsWithoutChangingColorPreferences() throws {
         let f = try EditorFixture(); defer { f.cleanUp() }
         let model = f.model()

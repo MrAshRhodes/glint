@@ -141,11 +141,13 @@ final class EditorModel: ObservableObject {
     /// Set when the editor only designs a preset; the image is a throwaway preview.
     let design: PresetDesign?
     let undoManager = UndoManager()
+    private(set) var editRevision = 0
 
     @Published var settings: RenderSettings {
         didSet {
             if isRecording, settings.autoBalance { settings.autoBalance = false }
             guard settings != oldValue else { return }
+            editRevision += 1
             onBeginEditing?()
             if settings.usesDesktopWallpaper != oldValue.usesDesktopWallpaper { refreshWallpaper() }
             if remembersSettings {
@@ -158,6 +160,7 @@ final class EditorModel: ObservableObject {
     }
     @Published private(set) var annotations: [Annotation] = [] {
         didSet {
+            editRevision += 1
             refreshProvisional()
             requestRender()
         }
@@ -165,7 +168,10 @@ final class EditorModel: ObservableObject {
     /// Always empty while a zoom area is being edited, so Delete, nudges and other selection commands can't
     /// touch annotations the canvas isn't showing handles for.
     @Published var selection: Set<UUID> = [] {
-        didSet { if editedZoomArea != nil, !selection.isEmpty { selection = [] } }
+        didSet {
+            if editedZoomArea != nil, !selection.isEmpty { selection = [] }
+            if selection != oldValue { styleCoalesceKey = nil }
+        }
     }
     @Published private(set) var recordingTime: TimeInterval = 0
     /// Click highlights, cursor emphasis and zoom of a recording; nil (or inert) leaves every frame unchanged.
@@ -309,7 +315,21 @@ final class EditorModel: ObservableObject {
     }
 
     /// True when exported frames depend on the time they are shown at, not just on the source frame.
-    var recordingRendersTimedEffects: Bool { exportPresentation != nil }
+    func recordingRendersTimedEffects(in range: ClosedRange<TimeInterval>) -> Bool {
+        exportPresentation != nil || annotations.contains { annotation in
+            if let timing = annotation.visibleRange, timing.isValid {
+                guard timing.end > range.lowerBound, timing.start < range.upperBound else { return false }
+                if timing.start > range.lowerBound || timing.end < range.upperBound { return true }
+            }
+            // Only opaque redactions support tracking. Their cover can move between source frames
+            // or switch to a reviewed fixed cover even when all keyframe positions agree.
+            guard annotation.isTrackable, let track = annotation.track, let first = track.keyframes.first else {
+                return false
+            }
+            return track.keyframes.contains { $0.rect != first.rect }
+                || track.uncertainIntervals.contains { $0.resolution == .fixedCover }
+        }
+    }
 
     init(context: EditorContext, preferences: AppPreferences, presetStore: PresetStore, design: PresetDesign? = nil,
          recognizeText: @escaping (CGImage) async throws -> [RecognizedLine] = { try await TextRecognizer.recognize(in: $0) },
@@ -811,6 +831,8 @@ final class EditorModel: ObservableObject {
     }
 
     func beginInteraction() {
+        // A drag or inline text edit can still be in progress when a copy finishes.
+        editRevision += 1
         onBeginEditing?()
         interactionBase = annotations
     }

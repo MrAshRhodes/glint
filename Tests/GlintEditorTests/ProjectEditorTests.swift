@@ -126,6 +126,33 @@ struct ProjectEditorTests {
         controller.window?.close()
     }
 
+    @Test func retrySavesEditsMadeSinceTheFailedProjectSave() async throws {
+        let f = try EditorFixture(); defer { f.cleanUp() }
+        try FileManager.default.createDirectory(at: f.directory, withIntermediateDirectories: true)
+        let folder = f.directory.appendingPathComponent("destination")
+        try Data().write(to: folder) // Not a directory: the first save cannot stage the package here.
+        let url = folder.appendingPathComponent("Saved.glint")
+        var services = EditorExportServices()
+        services.saveActivity = ProjectSaveActivity()
+        services.chooseProjectDestination = { _, _, completion in completion(url) }
+        services.beep = {}
+        let controller = f.controller(services: services)
+        defer { controller.window?.close() }
+        controller.saveAsProject(nil)
+        await controller.waitForProjectSave()
+        let retry = try #require(controller.actions.retryExport)
+
+        let annotation = controller.model.makeAnnotation(.rectangle(CGRect(x: 2, y: 4, width: 20, height: 30)))
+        controller.model.append(annotation)
+        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        retry()
+        await controller.waitForProjectSave()
+        let reopened = try ProjectStore.read(from: url, snapshotRoot: f.directory.appendingPathComponent("Snapshots"))
+        defer { reopened.discardSnapshot() }
+        #expect(reopened.state.annotations == [annotation])
+    }
+
     @Test func theMenuItemIsOfferedOnlyOutsideThePresetDesigner() throws {
         let f = try EditorFixture(); defer { f.cleanUp() }
         let controller = f.controller(services: EditorExportServices())

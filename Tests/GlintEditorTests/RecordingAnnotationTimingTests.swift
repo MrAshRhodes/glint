@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import ImageIO
 import SwiftUI
 import Testing
@@ -184,6 +185,62 @@ struct RecordingAnnotationTimingTests {
         #expect(window.makeFirstResponder(nil))
         #expect(controller.editor.handleShortcut(left))
         #expect(abs(controller.playback.currentTime - (1.5 - 1.0 / 30)) < 0.001)
+    }
+
+    @Test func savedMP4ShowsATimedRectangleBetweenSourceFrames() async throws {
+        let f = try EditorFixture(); defer { f.cleanUp() }
+        let video = try RecordingEditorFixture(); defer { video.cleanUp() }
+        let recording = try await video.recording(frames: 2, fps: 1)
+        let controller = RecordingEditorWindowController(recording: recording, services: video.services(),
+                                                         preferences: f.preferences, presetStore: f.presets)
+        defer { controller.window?.close() }
+        controller.editor.model.settings = .passThrough
+        let rectangle = Annotation(kind: .rectangle(CGRect(x: 40, y: 20, width: 80, height: 50)),
+                                   style: AnnotationStyle(fill: .red),
+                                   visibleRange: AnnotationTiming(start: 0.25, end: 0.75))
+        controller.editor.model.updateLive([rectangle])
+        controller.model.options.format = .mp4
+        let url = video.directory.appendingPathComponent("saved.mp4")
+        controller.model.start(.save(url))
+        await controller.model.waitForExport()
+
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        for time in [0.1, 0.3, 0.4, 0.5, 0.6, 0.7, 0.9] {
+            let frame = try await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image
+            let pixels = try #require(PixelBuffer(frame))
+            let (r, g, b, _) = pixels.pixel(pixels.width / 2, pixels.height / 2)
+            #expect((r > 200 && g < 60 && b < 60) == rectangle.isVisible(at: time), "Decoded frame at \(time)s")
+        }
+    }
+
+    @Test func savedMP4MovesAManualRedactionBetweenSourceFrames() async throws {
+        let f = try EditorFixture(); defer { f.cleanUp() }
+        let video = try RecordingEditorFixture(); defer { video.cleanUp() }
+        let recording = try await video.recording(frames: 2, fps: 1)
+        let controller = RecordingEditorWindowController(recording: recording, services: video.services(),
+                                                         preferences: f.preferences, presetStore: f.presets)
+        defer { controller.window?.close() }
+        controller.editor.model.settings = .passThrough
+        let first = CGRect(x: 10, y: 30, width: 20, height: 30)
+        let track = RedactionTrack(keyframes: [
+            .init(time: 0, rect: first, source: .manual),
+            .init(time: 1, rect: first.offsetBy(dx: 120, dy: 0), source: .manual),
+        ], analyzedRange: .init(start: 0, end: 2), frameBounds: CGRect(origin: .zero, size: recording.pixelSize))
+        controller.editor.model.updateLive([Annotation(kind: .redact(first), style: .init(color: .black), track: track)])
+        controller.model.options.format = .mp4
+        let url = video.directory.appendingPathComponent("tracked.mp4")
+        controller.model.start(.save(url))
+        await controller.model.waitForExport()
+
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let frame = try await generator.image(at: CMTime(value: 1, timescale: 2)).image
+        let pixels = try #require(PixelBuffer(frame))
+        let (r, g, b, _) = pixels.pixel(80, 45)
+        #expect(r < 30 && g < 30 && b < 30, "The interpolated cover must be visible halfway between keyframes")
     }
 
     @Test func copiedGIFRespectsSourceRangesAfterTrimmingAndTimingEditsInvalidatePreparedFiles() async throws {

@@ -224,9 +224,14 @@ struct RecordingPresentationTests {
         defer { controller.window?.close() }
         controller.model.options.format = .mp4
 
+        let rect = CGRect(x: 4, y: 4, width: 20, height: 20)
+        let fullClip = AnnotationTiming(start: 0, end: recording.duration)
+        let stationary = RedactionTrack(keyframes: [.init(time: 0, rect: rect, source: .manual)],
+                                       analyzedRange: fullClip, frameBounds: CGRect(origin: .zero, size: recording.pixelSize))
+        controller.editor.model.updateLive([Annotation(kind: .pixelate(rect), visibleRange: fullClip, track: stationary)])
         controller.model.start(.prepare)
         await controller.model.waitForExport()
-        #expect(box.options.last?.resamplesStyledFrames == false, "Without effects every source frame is used as is")
+        #expect(box.options.last?.resamplesStyledFrames == false, "A stationary full-clip cover needs only source frames")
 
         _ = try #require(controller.model.presentation.addZoom(at: 0, sourceDuration: recording.duration))
         controller.model.start(.prepare)

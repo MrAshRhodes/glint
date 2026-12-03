@@ -8,6 +8,13 @@ See [GitHub Releases](https://github.com/MrAshRhodes/glint/releases) for downloa
 
 ## [Unreleased]
 
+### Fixed
+
+- MP4 exports show timed annotations and moving tracked redactions even when the screen recording holds the same frame.
+- Copy still puts the image as it looked at the time of copying on the clipboard, but no longer closes the editor over later edits.
+- Retrying a failed project save includes edits made since the failed attempt.
+- Undoing an annotation style change no longer also reverts a recent style change on a different selection.
+
 ## [1.9.2] - 2026-11-11
 
 ### Removed
