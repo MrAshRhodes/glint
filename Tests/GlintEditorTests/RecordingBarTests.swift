@@ -107,6 +107,23 @@ struct RecordingBarTests {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
 
+    private func segmentedControls(in view: NSView) -> [NSSegmentedControl] {
+        ((view as? NSSegmentedControl).map { [$0] } ?? []) + view.subviews.flatMap { segmentedControls(in: $0) }
+    }
+
+    // An accessibility press on a segment runs NSSegmentedCell's click tracking, whose event pumping leaves a stop
+    // request on the main run loop that later ends the whole test process. Choosing the segment on the real control
+    // and sending the control's own action drives the same SwiftUI binding without that tracking loop.
+    private func choose(_ label: String, in host: NSView) throws {
+        _ = try node(label, in: host)
+        let match = segmentedControls(in: host).lazy.compactMap { control -> (NSSegmentedControl, Int)? in
+            (0..<control.segmentCount).first { control.label(forSegment: $0) == label }.map { (control, $0) }
+        }.first
+        let (control, segment) = try #require(match, "No segmented control offers \(label)")
+        control.selectedSegment = segment
+        #expect(control.sendAction(control.action, to: control.target), "\(label) must send its action")
+    }
+
     @Test func controlsHaveAccessibleNamesAndStayInsideTheBarInBothAppearances() throws {
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             for width: CGFloat in [660, 940] {
@@ -135,8 +152,7 @@ struct RecordingBarTests {
             host.layoutSubtreeIfNeeded()
             #expect(!recording.canExport)
             for (label, seconds) in [("2×", 20.0), ("4×", 10.0), ("1×", 40.0)] {
-                let segment = try node(label, in: host)
-                segment.accessibilityPerformAction(.press)
+                try choose(label, in: host)
                 RunLoop.main.run(until: Date().addingTimeInterval(0.02))
                 host.layoutSubtreeIfNeeded()
                 #expect(recording.outputDuration == seconds)
