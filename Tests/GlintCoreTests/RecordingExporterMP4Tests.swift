@@ -11,6 +11,25 @@ struct RecordingExporterMP4Tests {
         try await AVURLAsset(url: url).load(.duration).seconds
     }
 
+    @Test(arguments: [RecordingExportSpeed.double, .quadruple])
+    func fasterMP4AdvancesThroughTheTrimWithoutChangingTheSource(speed: RecordingExportSpeed) async throws {
+        let fixture = try RecordingExportFixture(); defer { fixture.cleanUp() }
+        let source = try await fixture.video(frames: 60)
+        let original = try Data(contentsOf: source)
+        let output = try await RecordingExporter.export(source: source, range: 1...5,
+            options: RecordingExportOptions(format: .mp4, speed: speed), outputDirectory: fixture.outputDirectory)
+        let asset = AVURLAsset(url: output)
+        let length = speed == .double ? 2.0 : 1.0
+        #expect(abs(try await duration(of: output) - length) < 0.005)
+        #expect(try await asset.loadTracks(withMediaType: .audio).isEmpty)
+        for (fraction, sourceTime) in [(0.0, 1.0), (0.5, 3.0), (0.9, 4.6)] {
+            let red = try await SyntheticVideo.red(at: fraction * length, in: output)
+            let expected = try await SyntheticVideo.red(at: sourceTime, in: source)
+            #expect(abs(red - expected) < 15, "Source \(sourceTime) s: red \(red), expected \(expected)")
+        }
+        #expect(try Data(contentsOf: source) == original)
+    }
+
     @Test func trimmedExportHasTheRangeDuration() async throws {
         let fixture = try RecordingExportFixture(); defer { fixture.cleanUp() }
         let source = try await fixture.video(frames: 40, fps: 10)

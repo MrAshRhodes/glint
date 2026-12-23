@@ -114,7 +114,8 @@ struct RecordingBarTests {
                     let window = try #require(host.window)
                     let hostFrame = host.convert(host.bounds, to: nil)
                     for label in actionLabels + ["Trim start in seconds", "Trim end in seconds",
-                                                 "Adjust trim start", "Adjust trim end", "Export format",
+                                                 "Adjust trim start", "Adjust trim end", "Output speed",
+                                                 "Output duration", "Export format",
                                                  "Trim start", "Trim end", "Playhead"] {
                         let control = try node(label, in: host)
                         let screen = try #require((control.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue)
@@ -124,6 +125,25 @@ struct RecordingBarTests {
                                 "\(label) at \(frame) overflows the \(width)-point recording bar")
                     }
                 }
+            }
+        }
+    }
+
+    @Test func outputSpeedChangesTheExportNotThePlaybackRange() throws {
+        try withBar(duration: 44) { host, recording, playback, _ in
+            recording.setTrimStart(4)
+            host.layoutSubtreeIfNeeded()
+            #expect(!recording.canExport)
+            for (label, seconds) in [("2×", 20.0), ("4×", 10.0), ("1×", 40.0)] {
+                let segment = try node(label, in: host)
+                segment.accessibilityPerformAction(.press)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                host.layoutSubtreeIfNeeded()
+                #expect(recording.outputDuration == seconds)
+                let duration = try node("Output duration", in: host)
+                #expect(duration.value(forKey: "accessibilityValue") as? String == String(format: "%.2f seconds", seconds))
+                #expect(recording.canExport == (seconds <= 30))
+                #expect(recording.trim.range == 4...44 && playback.range == 4...44)
             }
         }
     }
@@ -161,6 +181,7 @@ struct RecordingBarTests {
     @Test func unresolvedTrackedRedactionsWarnAndDisableExport() throws {
         let id = UUID()
         try withBar { host, recording, playback, _ in
+            recording.options.speed = .quadruple
             recording.unresolvedRedactionIntervals = [
                 UnresolvedRedactionInterval(annotationID: id, start: 4, end: 5, reason: .uncertainTracking),
             ]

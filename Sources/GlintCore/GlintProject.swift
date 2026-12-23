@@ -68,15 +68,19 @@ public enum ProjectFeatures {
     /// Pointer samples, clicks or editable presentation settings must not be silently lost by an older build.
     public static let presentation = "presentation"
 
+    /// Older builds would silently export accelerated projects at normal speed.
+    public static let recordingSpeed = "recordingSpeed"
+
     /// Every feature string this build understands.
-    public static let supported: Set<String> = [redactionTracks, presentation]
+    public static let supported: Set<String> = [redactionTracks, presentation, recordingSpeed]
 
     /// The feature strings `state` relies on, written to the manifest so older builds refuse it.
     public static func required(by state: ProjectState) -> [String] {
         var features: [String] = []
         if state.annotations.contains(where: { $0.track != nil }) { features.append(redactionTracks) }
-        if case .recording(let recording) = state, recording.presentation != Presentation() {
-            features.append(presentation)
+        if case .recording(let recording) = state {
+            if recording.presentation != Presentation() { features.append(presentation) }
+            if recording.options.speed != .normal { features.append(recordingSpeed) }
         }
         return features
     }

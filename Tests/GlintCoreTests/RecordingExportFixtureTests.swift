@@ -11,6 +11,15 @@ enum SyntheticVideo {
         let description: String
     }
 
+    /// Measure the ramp after decoding rather than assuming a specific H.264 colour conversion.
+    static func red(at seconds: Double, in url: URL) async throws -> Double {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let frame = try await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)).image
+        return Double(TestImages.pixel(frame, 100, 60).r)
+    }
+
     /// Writes `frames` BGRA frames, one every `1 / fps` seconds. The red channel ramps from 0 to 255 over the clip,
     /// so a frame's colour says where in the recording it came from.
     static func write(to url: URL, frames: Int, fps: Int32 = 10, size: CGSize = CGSize(width: 160, height: 90),

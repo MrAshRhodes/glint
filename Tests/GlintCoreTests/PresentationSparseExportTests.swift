@@ -64,6 +64,31 @@ struct PresentationSparseExportTests {
     private let settings = RenderSettings(padding: 0, inset: 0, cornerRadius: 0, shadow: .none,
                                           background: .solid(.white), autoBalance: false)
 
+    @Test func acceleratedTrimInsideAHeldFramePreservesTimedOverlays() async throws {
+        let fixture = try RecordingExportFixture(); defer { fixture.cleanUp() }
+        let source = try await sparseVideo(fixture, times: [0, 0.05, 5.9], duration: 6)
+        let times = ProgressLog()
+        let settings = settings
+        let mask = Annotation(kind: .redact(CGRect(x: 50, y: 25, width: 60, height: 40)),
+                              style: AnnotationStyle(color: .black), visibleRange: AnnotationTiming(start: 2, end: 4))
+        let output = try await RecordingExporter.export(
+            source: source, range: 1...5,
+            options: RecordingExportOptions(format: .mp4, speed: .quadruple, resamplesStyledFrames: true),
+            outputDirectory: fixture.outputDirectory,
+            frameRenderer: { frame, time in
+                times.record(time)
+                return try Compositor.render(image: frame, settings: settings, annotations: [mask], annotationTime: time)
+            })
+        let frames = try await decodedMP4(output)
+        #expect(abs(try await AVURLAsset(url: output).load(.duration).seconds - 1) < 0.005)
+        try #require(frames.count == 30 && times.all.count == 30)
+        for (index, frame) in frames.enumerated() {
+            let sourceTime = 1 + 4 * Double(index) / 30
+            #expect(abs(times.all[index] - sourceTime) < 0.00001)
+            #expect((TestImages.pixel(frame, 80, 45).r < 35) == (2..<4).contains(sourceTime))
+        }
+    }
+
     private func export(_ source: URL, _ fixture: RecordingExportFixture, resamples: Bool,
                         annotations: [Annotation] = [], presentation: Presentation) async throws -> ([CGImage], [Double]) {
         let times = ProgressLog()

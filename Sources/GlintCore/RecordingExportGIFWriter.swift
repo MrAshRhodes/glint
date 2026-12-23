@@ -47,7 +47,7 @@ final class GIFStreamWriter {
         guard let block = Self.imageBlock(fromSingleFrameGIF: single) else {
             throw RecordingExportError.encodingFailed("the system GIF encoder produced an unexpected layout")
         }
-        let delay = UInt16(clamping: max(delayCentiseconds, 2))
+        let delay = UInt16(clamping: max(delayCentiseconds, GIFLimits.minimumDelayCentiseconds))
         // Disposal 1 (leave in place), no transparency: every frame covers the whole canvas.
         var frame: [UInt8] = [0x21, 0xF9, 0x04, 0x04, UInt8(delay & 0xFF), UInt8(delay >> 8), 0x00, 0x00]
         frame.append(contentsOf: block)

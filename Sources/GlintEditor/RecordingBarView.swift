@@ -65,7 +65,7 @@ struct RecordingBarView: View {
     }
 
     private var trimAndFormat: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             trimControl(isStart: true)
             trimControl(isStart: false)
             Button {
@@ -79,6 +79,7 @@ struct RecordingBarView: View {
             .accessibilityLabel("Reset trim")
             .help("Use the whole recording")
             Spacer(minLength: 0)
+            outputSpeed
             Picker("Export format", selection: $recording.options.format) {
                 ForEach(RecordingFileFormat.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }
@@ -101,6 +102,30 @@ struct RecordingBarView: View {
             }
         }
         .disabled(recording.isExporting)
+    }
+
+    private var outputSpeed: some View {
+        let seconds = (recording.outputDuration * 100).rounded() / 100
+        return HStack(spacing: 8) {
+            VStack(alignment: .trailing, spacing: 0) {
+                Text("Output speed").foregroundStyle(.secondary).accessibilityHidden(true)
+                Text(String(format: "%.2f s", seconds))
+                    .fontWeight(.medium)
+                    .accessibilityLabel("Output duration")
+                    .accessibilityValue(String(format: "%.2f seconds", seconds))
+            }
+            .font(.caption.monospacedDigit())
+            .fixedSize()
+            Picker("Output speed", selection: $recording.options.speed) {
+                ForEach(RecordingExportSpeed.allCases, id: \.self) { Text("\($0.rawValue)×").tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 120)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Output speed")
+        }
+        .help("Speed and duration of the exported file. Playback, trim and annotation times stay at 1×.")
     }
 
     private func trimControl(isStart: Bool) -> some View {
@@ -140,7 +165,7 @@ struct RecordingBarView: View {
                 ForEach(GIFMaxWidth.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }
             .accessibilityLabel("GIF maximum width")
-            Text("Up to \(GIFLimits.format(seconds: GIFLimits.maxDuration(framesPerSecond: recording.options.gif.framesPerSecond))) at this frame rate. Longer selections are never shortened automatically.")
+            Text("Up to \(GIFLimits.format(seconds: GIFLimits.maxDuration(framesPerSecond: recording.options.gif.framesPerSecond))) of output at this frame rate. Longer selections are never shortened automatically.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -201,7 +226,7 @@ struct RecordingBarView: View {
                 Spacer(minLength: 0)
                 Button("Fit to limit") { recording.fitToGIFLimit() }
                     .buttonStyle(.borderless)
-                    .help("Shorten the trim end to fit \(GIFLimits.format(seconds: issue.maxDuration)); keep the start")
+                    .help("Shorten the trim end for \(GIFLimits.format(seconds: issue.maxDuration)) of output; keep the start")
             }
         } else {
             HStack(spacing: 8) {

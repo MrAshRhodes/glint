@@ -32,11 +32,12 @@ public enum RecordingExporter {
             throw RecordingExportError.unsupportedFrameRate(options.gif.framesPerSecond)
         }
 
-        let asset = AVURLAsset(url: source)
+        let asset = AVURLAsset(url: source, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let sourceDuration = try await readableDuration(of: asset)
         let range = try validatedRange(range, sourceDuration: sourceDuration)
+        let outputDuration = options.speed.outputDuration(for: range.upperBound - range.lowerBound)
         if options.format == .gif,
-           let issue = GIFLimits.issue(duration: range.upperBound - range.lowerBound, options: options.gif) {
+           let issue = GIFLimits.issue(duration: outputDuration, options: options.gif) {
             throw RecordingExportError.gifLimitExceeded(issue)
         }
 
@@ -51,14 +52,18 @@ public enum RecordingExporter {
         do {
             switch options.format {
             case .gif:
-                try await writeGIF(asset: asset, range: range, options: options.gif, to: output,
+                try await writeGIF(asset: asset, start: range.lowerBound, outputDuration: outputDuration,
+                                   options: options, to: output,
                                    progress: progress, frameRenderer: frameRenderer)
             case .mp4:
-                if let frameRenderer {
-                    try await writeStyledMP4(asset: asset, range: range, to: output,
-                                             resamples: options.resamplesStyledFrames, progress: progress, frameRenderer: frameRenderer)
-                } else {
+                // Passthrough must never carry audio from an imported project into a silent recording export.
+                if frameRenderer == nil, options.speed == .normal,
+                   try await asset.loadTracks(withMediaType: .audio).isEmpty {
                     try await writeMP4(asset: asset, range: range, sourceDuration: sourceDuration, to: output, progress: progress)
+                } else {
+                    try await writeStyledMP4(asset: asset, range: range, to: output, speed: options.speed,
+                                             resamples: options.resamplesStyledFrames, progress: progress,
+                                             frameRenderer: frameRenderer ?? { image, _ in image })
                 }
             }
             try Task.checkCancellation()
@@ -109,10 +114,11 @@ public enum RecordingExporter {
 
     // MARK: GIF
 
-    private static func writeGIF(asset: AVAsset, range: ClosedRange<TimeInterval>, options: GIFExportOptions, to url: URL,
+    private static func writeGIF(asset: AVAsset, start: TimeInterval, outputDuration: TimeInterval,
+                                 options: RecordingExportOptions, to url: URL,
                                  progress: ProgressHandler?, frameRenderer: FrameRenderer?) async throws {
-        let fps = Double(options.framesPerSecond)
-        let count = GIFLimits.frameCount(duration: range.upperBound - range.lowerBound, framesPerSecond: options.framesPerSecond)
+        let fps = Double(options.gif.framesPerSecond)
+        let count = GIFLimits.frameCount(duration: outputDuration, framesPerSecond: options.gif.framesPerSecond)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = .zero
@@ -124,8 +130,7 @@ public enum RecordingExporter {
             try await withTaskCancellationHandler {
                 for index in 0..<count {
                     try Task.checkCancellation()
-                    // Frame times stay at least half a frame inside the range, so the last one is never past the end.
-                    let seconds = min(range.lowerBound + Double(index) / fps, range.upperBound - 0.001)
+                    let seconds = start + options.speed.sourceDuration(for: Double(index) / fps)
                     let sourceFrame = try await image(from: generator, at: seconds)
                     try autoreleasepool {
                         let frame = try frameRenderer?(sourceFrame, seconds) ?? sourceFrame
@@ -135,13 +140,15 @@ public enum RecordingExporter {
                         }
                         renderedSize = size
                         if writer == nil {
-                            let outputSize = options.maxWidth.outputSize(for: size)
+                            let outputSize = options.gif.maxWidth.outputSize(for: size)
                             writer = try GIFStreamWriter(url: url, width: Int(outputSize.width), height: Int(outputSize.height))
                         }
                         guard let writer else { throw RecordingExportError.encodingFailed("no GIF writer") }
                         let scaled = try opaqueScaled(frame, width: writer.width, height: writer.height)
                         try Task.checkCancellation()
-                        try writer.append(scaled, delayCentiseconds: delay(forFrame: index, framesPerSecond: fps))
+                        let delay = delay(forFrame: index, framesPerSecond: fps,
+                                          finalDuration: index == count - 1 ? outputDuration : nil)
+                        try writer.append(scaled, delayCentiseconds: delay)
                     }
                     progress?(Double(index + 1) / Double(count))
                 }
@@ -157,9 +164,9 @@ public enum RecordingExporter {
     }
 
     /// Centisecond delay of frame `index`. GIF delays are whole centiseconds, so each is rounded against the running
-    /// total; the animation then lasts as long as the range even at 15 fps (6.67 cs per frame).
-    static func delay(forFrame index: Int, framesPerSecond fps: Double) -> Int {
-        let end = (Double(index + 1) * 100 / fps).rounded()
+    /// total. End the last frame at the selected duration even when it isn't a whole number of frames.
+    static func delay(forFrame index: Int, framesPerSecond fps: Double, finalDuration: TimeInterval? = nil) -> Int {
+        let end = ((finalDuration ?? (Double(index + 1) / fps)) * 100).rounded()
         let start = (Double(index) * 100 / fps).rounded()
         return Int(end - start)
     }
