@@ -33,6 +33,9 @@ final class RecordingCoordinator {
         var fail: @MainActor (String, String) -> Void = { Notifier.postFailure(title: $0, body: $1) }
         var showPermissions: @MainActor () -> Void = { PermissionsWindow.shared.show() }
         var beep: @MainActor () -> Void = { NSSound.beep() }
+        /// Keeps finished recordings for Reopen Last Video and expires them. Nil keeps nothing, so a coordinator built
+        /// without it behaves exactly as it did before recordings could be reopened.
+        var retention: RecordingRetention?
 
         @MainActor
         static func openEditor(_ video: RecordedVideo, preferences: AppPreferences, presetStore: PresetStore,
@@ -51,11 +54,24 @@ final class RecordingCoordinator {
     }
 
     private let services: Services
+    private var retention: RecordingRetention? { services.retention }
     private let snapToEdges: () -> Bool
     private let isCaptureBusy: () -> Bool
     private var session: (any RecordingSessioning)?
     private var editors: [ObjectIdentifier: AnyObject] = [:]
     private(set) var phase: RecordingPhase = .idle
+    /// Copies of finished recordings into the Output folder, one at a time and in order.
+    private let keepQueue = RetentionQueue(priority: .userInitiated)
+    /// Recordings that finished but were not kept since launch: the copy failed, or keeping was turned off while it
+    /// waited. Only the editor that opened for such a recording holds it.
+    private(set) var unkeptRecordings = 0
+    private var reportedCleanupFailures: Set<String> = []
+    private var availabilityRequest = UUID()
+    private var isReopening = false
+    /// Whether a kept recording can be reopened. A cache: asking the disk happens off the main thread.
+    private(set) var canReopenLastVideo = false
+    /// Called when `canReopenLastVideo` changes, so menus that are already open follow it.
+    var onReopenAvailabilityChanged: ((Bool) -> Void)?
 
     /// Mirrors the phase into the menu bar title (nil clears it).
     var onStatusTitle: ((String?) -> Void)?
@@ -123,7 +139,7 @@ final class RecordingCoordinator {
                 if reason == .timeLimit {
                     services.notify("Recording stopped", Self.timeLimitMessage)
                 }
-                present(video)
+                keepThenPresent(video)
             } catch CaptureError.cancelled {
                 finish(session)
             } catch CaptureError.permissionDenied {
@@ -163,12 +179,140 @@ final class RecordingCoordinator {
         }
         if let token, !closed { editors[ObjectIdentifier(token)] = token }
     }
+
+    // MARK: kept recordings
+
+    /// Opens the editor for a finished recording. When recordings are kept, the clip is copied to the Output folder first
+    /// (off the main thread), before anything can edit or discard it. The editor opens either way, whatever happens
+    /// to the copy.
+    private func keepThenPresent(_ video: RecordedVideo) {
+        guard let retention, retention.retainsRecordings else {
+            present(video)
+            return
+        }
+        keepQueue.enqueue({ Result { try retention.retain(video) } }, completion: { [weak self] result in
+            guard let self else { return }
+            finishKeeping(result)
+            present(video)
+        })
+    }
+
+    private func finishKeeping(_ result: Result<RetainedRecording, Error>) {
+        defer { Task { await refreshReopenAvailability() } }
+        guard case .failure(let error) = result else { return }
+        unkeptRecordings += 1
+        // Turned off while the copy waited: nothing to report.
+        if let error = error as? RecordingRetentionError, error == .disabled { return }
+        services.notify("Recording not kept for reopening",
+                        "\(error.localizedDescription)\nThe recording still opens in the editor.")
+    }
+
+    /// True while a finished recording is still being copied to the Output folder.
+    var isKeepingRecording: Bool { !keepQueue.isIdle }
+
+    /// How waiting for the copies of finished recordings ended.
+    enum KeepingOutcome: Equatable {
+        /// Every copy finished and every recording was kept.
+        case kept
+        /// Every copy finished, but a recording was not kept. It exists only in the editor that opened for it.
+        case notKept
+        /// The time ran out before the copies finished.
+        case timedOut
+    }
+
+    /// Waits for pending copies, and tells apart a queue that drained because the copies succeeded from one that drained
+    /// because they failed. `unkept` is `unkeptRecordings` as it was when the wait was asked for; failures after that
+    /// count, even those that happen before this starts to wait.
+    func waitForKeeping(timeout: Duration? = nil, since unkept: Int? = nil) async -> KeepingOutcome {
+        let before = unkept ?? unkeptRecordings
+        guard await keepQueue.waitUntilIdle(timeout: timeout) else { return .timedOut }
+        return unkeptRecordings > before ? .notKept : .kept
+    }
+
+    func notifyKeepingPreventedQuit() {
+        services.notify("Recording is still being saved",
+                        "Glint stayed open to finish keeping your recording. Please try quitting again when saving finishes.")
+    }
+
+    /// Quitting is held when a recording could not be kept while Glint waited for it: the editor that opened for it is the
+    /// only place it exists, and quitting would lose it. It is a failure the user must not miss.
+    func notifyUnkeptRecordingPreventedQuit() {
+        services.fail("Your recording was not kept",
+                      "Glint stayed open so the recording is not lost. It is open in the editor: save or export it, then quit again.")
+    }
+
+    /// Opens the newest kept recording in the editor, as it was recorded. The editor works on a private copy, so the
+    /// kept original is never opened, changed or deleted. One that is missing or can't be read is reported.
+    func reopenLastVideo() async {
+        guard let retention, !isReopening else { return }
+        isReopening = true
+        defer { isReopening = false }
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<RecordedVideo, Error> in
+            do { return .success(try await retention.reopen()) } catch { return .failure(error) }
+        }.value
+        switch result {
+        case .success(let video): present(video)
+        case .failure(let error): reportReopenFailure(error)
+        }
+        await refreshReopenAvailability()
+    }
+
+    private func reportReopenFailure(_ error: Error) {
+        if let error = error as? RecordingRetentionError, error == .nothingKept {
+            services.notify("No recording to reopen", error.localizedDescription)
+        } else {
+            services.fail("Cannot reopen recording", error.localizedDescription)
+        }
+    }
+
+    /// Refreshes the cached menu availability without waiting for the index or a Trash operation on the UI thread.
+    @discardableResult
+    func refreshReopenAvailability() async -> RetainedRecording? {
+        guard let retention else { return nil }
+        let request = UUID()
+        availabilityRequest = request
+        let recording = await Task.detached(priority: .utility) { retention.latest() }.value
+        if availabilityRequest == request {
+            canReopenLastVideo = recording != nil
+            onReopenAvailabilityChanged?(canReopenLastVideo)
+        }
+        return recording
+    }
+
+    /// One cleanup pass: moves expired kept recordings to the Trash off the main thread and reports problems. Does
+    /// nothing unless history is on and a retention period is set.
+    func runRetentionCleanup() async {
+        guard let retention, retention.cleansUp else {
+            await refreshReopenAvailability()
+            return
+        }
+        let report = await Task.detached(priority: .utility) { retention.cleanUp() }.value
+        reportCleanupFailures(report.failures)
+        await refreshReopenAvailability()
+    }
+
+    /// At most one notification per pass, and none while the same files keep failing.
+    private func reportCleanupFailures(_ failures: [String]) {
+        let current = Set(failures)
+        guard !current.isEmpty else {
+            reportedCleanupFailures = []
+            return
+        }
+        guard current != reportedCleanupFailures else { return }
+        reportedCleanupFailures = current
+        let shown = failures.prefix(3).joined(separator: "\n")
+        let more = failures.count > 3 ? "\n…and \(failures.count - 3) more." : ""
+        services.notify("Old recordings could not be removed",
+                        "\(shown)\(more)\nThey stay in the Output folder and Glint will try again later.")
+    }
 }
 
 extension RecordingCoordinator.Services {
-    /// Opens recordings in an editor that shares the app's preferences and presets, like the screenshot editor.
+    /// Opens recordings in an editor that shares the app's preferences and presets, like the screenshot editor, and
+    /// keeps them for reopening when the preferences ask for it.
     init(preferences: AppPreferences, presetStore: PresetStore) {
         self.init()
+        retention = RecordingRetention(preferences: preferences)
         makeSession = { snapToEdges in
             ScreenRecordingSession(snapToEdges: snapToEdges, showsCursor: !preferences.recordingEditablePointer)
         }

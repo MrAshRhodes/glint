@@ -111,8 +111,9 @@ public struct ClickEvent: Codable, Equatable, Hashable, Identifiable, Sendable {
     }
 }
 
-/// What Glint recorded about the pointer alongside a video. It stays in memory unless explicitly saved in
-/// an editable project; nothing is written next to an exported clip.
+/// What Glint recorded about the pointer alongside a video. It stays in memory unless it is saved in an editable
+/// project, or in a hidden file next to the clip kept for Reopen Last Video when the user opted in to keeping
+/// recordings; nothing is written next to an exported clip.
 public struct PresentationCapture: Codable, Equatable, Sendable {
     public var pointer: PointerTrack
     public var clicks: [ClickEvent]

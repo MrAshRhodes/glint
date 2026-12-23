@@ -107,6 +107,7 @@ public final class AppPreferences {
         public static let saveRaw = "glint.saveRaw"
         public static let saveOutput = "glint.saveOutput"
         public static let keepCopiedImages = "glint.keepCopiedImages"
+        public static let keepRecordings = "glint.keepRecordings"
         public static let outputRetentionDays = "glint.outputRetentionDays"
         public static let copyToClipboardAfterCapture = "glint.copyToClipboardAfterCapture"
         public static let openEditorAfterCapture = "glint.openEditorAfterCapture"
@@ -137,8 +138,8 @@ public final class AppPreferences {
         /// Legacy key retained only so resetToDefaults clears it.
         public static let redactStyle = "glint.redactStyle"
         public static var all: [String] {
-            [saveDirectory, historyDirectory, saveHistory, saveRaw, saveOutput, keepCopiedImages, outputRetentionDays,
-             copyToClipboardAfterCapture, openEditorAfterCapture, autoBalance, autoRedact, autoRedactOptions,
+            [saveDirectory, historyDirectory, saveHistory, saveRaw, saveOutput, keepCopiedImages, keepRecordings,
+             outputRetentionDays, copyToClipboardAfterCapture, openEditorAfterCapture, autoBalance, autoRedact, autoRedactOptions,
              defaultPresetName, hotkeys,
              hideDockIcon, launchAtLogin, soundsEnabled, notificationsEnabled, theme, closeAfterCopy,
              hideWindowsDuringCapture, snapToEdges, recordingEditablePointer,
@@ -189,8 +190,13 @@ public final class AppPreferences {
     public var keepCopiedImages: Bool {
         get { bool(Key.keepCopiedImages, false) } set { defaults.set(newValue, forKey: Key.keepCopiedImages) }
     }
-    /// How long the files Glint wrote to `Output/` after opting in are kept before they move to the Trash.
-    /// Forever by default; a missing, unknown or negative stored value also reads as `.forever`.
+    /// Keep the unedited clip of every finished screen recording in `Output/` so it can be reopened. Needs
+    /// `saveHistory`; off by default, and separate from `keepCopiedImages` so opting in to one never opts in to the other.
+    public var keepRecordings: Bool {
+        get { bool(Key.keepRecordings, false) } set { defaults.set(newValue, forKey: Key.keepRecordings) }
+    }
+    /// How long the screenshots and recordings Glint wrote to `Output/` after opting in are kept before they move to
+    /// the Trash. Forever by default; a missing, unknown or negative stored value also reads as `.forever`.
     public var outputRetention: OutputRetentionPeriod {
         get {
             (defaults.object(forKey: Key.outputRetentionDays) as? Int).map(OutputRetentionPeriod.init(storedDays:)) ?? .forever

@@ -25,8 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         ))
     }()
     lazy var cleanupScheduler: OutputCleanupScheduler = {
-        let pipeline = pipeline
-        return OutputCleanupScheduler(run: { await pipeline.runOutputCleanup() })
+        OutputCleanupScheduler(run: { [weak self] in await self?.runOutputCleanup() })
     }()
     lazy var hotkeys = HotkeyController(prefs: prefs) { [weak self] in self?.perform($0) }
     /// Built the first time Settings opens: its panes take launch time and most launches never show them.
@@ -37,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             PreferencesWindowController(prefs: prefs, store: presetStore, hotkeys: hotkeys)
         }
     }()
-    /// How long quitting waits for kept screenshots that are still being written.
+    /// How long quitting waits for kept screenshots and recordings that are still being written.
     var terminationGrace: Duration = .seconds(3)
     var replyToTermination: (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
     /// Project saves quitting waits for.
@@ -60,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var statusItem: NSStatusItem?
     private let menu: NSMenu
     private let reopenMenuItems = NSHashTable<NSMenuItem>.weakObjects()
+    private let reopenVideoMenuItems = NSHashTable<NSMenuItem>.weakObjects()
     private let capturePrewarmer = CapturePrewarmer()
 
     init(prefs: AppPreferences = .shared, menu: NSMenu = NSMenu()) {
@@ -110,14 +110,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     func startOutputCleanup() {
         cleanupScheduler.start()
         Task { await pipeline.refreshReopenAvailability() }
+        Task { await recorder.refreshReopenAvailability() }
         guard cleanupObserver == nil else { return }
         cleanupObserver = NotificationCenter.default.addObserver(forName: .glintPreferencesChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.cleanupScheduler.preferencesChanged()
                 Task { await self.pipeline.refreshReopenAvailability() }
+                Task { await self.recorder.refreshReopenAvailability() }
             }
         }
+    }
+
+    /// One cleanup pass over the kept screenshots and the kept recordings, each expiring under the shared period.
+    func runOutputCleanup() async {
+        await pipeline.runOutputCleanup()
+        await recorder.runRetentionCleanup()
     }
 
     func stopOutputCleanup() {
@@ -133,21 +141,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    /// Quitting right after a copy must not lose the kept screenshot that is still being written.
+    /// Quitting right after a copy must not lose the kept screenshot or recording that is still being written.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if recorder.isActive {
             if recorder.isCapturing, !confirmDiscardRecording() { return .terminateCancel }
             recorder.cancel()
         }
         let keeping = pipeline.isKeepingScreenshots
-        guard keeping || projectSaves.isActive else { return .terminateNow }
-        Task { @MainActor [pipeline, terminationGrace, replyToTermination, projectSaves, notifyProjectSavePreventedQuit] in
+        let keepingRecording = recorder.isKeepingRecording
+        // Read now: a recording that fails to be kept before the wait below starts must still hold the quit.
+        let unkept = recorder.unkeptRecordings
+        guard keeping || keepingRecording || projectSaves.isActive else { return .terminateNow }
+        Task { @MainActor [pipeline, recorder, terminationGrace, replyToTermination, projectSaves, notifyProjectSavePreventedQuit] in
             let drained = keeping ? await pipeline.waitForRetention(timeout: terminationGrace) : true
             if !drained { pipeline.notifyRetentionPreventedQuit() }
+            // A recording is only presented in the editor once its copy is done, so a copy that failed leaves that
+            // editor as the one place the recording exists. Quitting then would lose it unseen: stay open instead.
+            let recorded = keepingRecording ? await recorder.waitForKeeping(timeout: terminationGrace, since: unkept) : .kept
+            switch recorded {
+            case .kept: break
+            case .notKept: recorder.notifyUnkeptRecordingPreventedQuit()
+            case .timedOut: recorder.notifyKeepingPreventedQuit()
+            }
             // A project being written would be left half-saved, so quitting waits for it too.
             let saved = await projectSaves.waitUntilIdle(timeout: terminationGrace)
             if !saved { notifyProjectSavePreventedQuit() }
-            replyToTermination(drained && saved)
+            replyToTermination(drained && recorded == .kept && saved)
         }
         return .terminateLater
     }
@@ -231,6 +250,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         Task { await pipeline.refreshReopenAvailability() }
+        Task { await recorder.refreshReopenAvailability() }
         guard menu === self.menu else { return }
         AppPerformance.measure("StatusMenuBuild") { rebuildStatusMenu(menu) }
     }
@@ -337,10 +357,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc private func openRecent(_ sender: NSMenuItem) { if let u = sender.representedObject as? URL { pipeline.openFile(u) } }
     @objc private func clearRecent() { RecentFiles.clear() }
     @objc private func reopenLastImage() { Task { await pipeline.reopenLastImage() } }
+    @objc private func reopenLastVideo() { Task { await recorder.reopenLastVideo() } }
 
     /// Menu validation must never wait for the index lock or disk; menu opening refreshes this cache asynchronously.
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(reopenLastImage) { return pipeline.canReopenLastImage }
+        if item.action == #selector(reopenLastVideo) { return recorder.canReopenLastVideo }
         if item.action == #selector(toggleRecording) { return recorder.phase != .finishing }
         return true
     }
@@ -391,6 +413,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         reopenMenuItems.add(item)
         pipeline.onReopenAvailabilityChanged = { [weak self] available in
             self?.reopenMenuItems.allObjects.forEach { $0.isEnabled = available }
+        }
+        let video = add(menu, "Reopen Last Video", #selector(reopenLastVideo))
+        video.isEnabled = recorder.canReopenLastVideo
+        reopenVideoMenuItems.add(video)
+        recorder.onReopenAvailabilityChanged = { [weak self] available in
+            self?.reopenVideoMenuItems.allObjects.forEach { $0.isEnabled = available }
         }
     }
 
