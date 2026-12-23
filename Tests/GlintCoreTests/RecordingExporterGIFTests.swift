@@ -10,6 +10,28 @@ struct RecordingExporterGIFTests {
         RecordingExportOptions(format: .gif, gif: GIFExportOptions(framesPerSecond: fps, maxWidth: width))
     }
 
+    @Test func fasterGIFSamplesSourceSecondsAndKeepsTheFractionalTail() async throws {
+        let fixture = try RecordingExportFixture(); defer { fixture.cleanUp() }
+        let source = try await fixture.video(frames: 40)
+        let times = ProgressLog()
+        let output = try await RecordingExporter.export(source: source, range: 1...3.12,
+            options: RecordingExportOptions(format: .gif, gif: GIFExportOptions(framesPerSecond: 10), speed: .quadruple),
+            outputDirectory: fixture.outputDirectory, frameRenderer: { frame, seconds in
+                times.record(seconds)
+                return frame
+            })
+        let gif = try #require(GIFInspection(url: output))
+        #expect(abs(gif.totalDuration - 0.53) < 0.001)
+        try #require(gif.frameCount == 5 && times.all.count == 5)
+        for index in 0..<5 {
+            let seconds = 1 + 0.4 * Double(index)
+            #expect(abs(times.all[index] - seconds) < 0.00001)
+            let red = TestImages.pixel(try #require(gif.image(at: index)), 100, 60).r
+            let expected = try await SyntheticVideo.red(at: seconds, in: source)
+            #expect(abs(Double(red) - expected) < 15, "Source \(seconds) s: red \(red), expected \(expected)")
+        }
+    }
+
     @Test func producesAnAnimatedLoopingGIFOfTheTrimmedRange() async throws {
         let fixture = try RecordingExportFixture(); defer { fixture.cleanUp() }
         let source = try await fixture.video(frames: 40, fps: 10)
@@ -127,6 +149,12 @@ struct RecordingExporterGIFTests {
             #expect(error.errorDescription?.contains("22.5 s") == true)
         }
         #expect(fixture.outputs().isEmpty)
+        var faster = gifOptions(fps: 10)
+        faster.speed = .double
+        let output = try await RecordingExporter.export(source: source, range: 0...31, options: faster,
+                                                        outputDirectory: fixture.outputDirectory)
+        let gif = try #require(GIFInspection(url: output))
+        #expect(gif.frameCount == 155 && abs(gif.totalDuration - 15.5) < 0.01)
     }
 
     @Test func exportsExactlyTheLimitWithoutDroppingFrames() async throws {

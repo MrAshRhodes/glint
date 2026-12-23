@@ -535,7 +535,7 @@ extension OutputPaths { public func recordingURL(date: Date = Date()) -> URL? } 
 
 ## Recording
 Recording model, GIF/MP4 exporter, and file and clipboard helpers. GlintCapture hands over a `RecordedVideo`;
-the recording editor trims and exports it. `RecordingTrim`, `RecordingExportOptions`, `GIFExportOptions`,
+the recording editor trims and exports it. `RecordingTrim`, `RecordingExportOptions`, `RecordingExportSpeed`, `GIFExportOptions`,
 `RecordingFileFormat` and `GIFMaxWidth` are `Codable` so projects can store them (see Projects), as are the presentation
 types below. The exporter, file and clipboard types are not.
 Shortcut: `HotkeyAction.recordScreen` (see Preferences).
@@ -577,9 +577,12 @@ public enum RecordingExporter {
   0.2 s (the whole file if shorter), and clamps an end up to 0.1 s past the duration. `readableDuration(of:)` gives an
   `AVAsset`'s duration (`sourceUnreadable` if it isn't a playable video). `progress` gets 0…1 off the main thread,
   ending with 1. Cancelling the surrounding `Task` deletes the partial file and throws `CancellationError`.
+- `RecordingExportSpeed`: `.normal` (1×, default), `.double` (2×) or `.quadruple` (4×).
+  `speed.outputDuration(for: trim.duration)` divides the selection length by the rate. Output time `t` maps to
+  `trim.start + speed.sourceDuration(for: t)`. The selection, playback and redaction review gate stay in source seconds.
 - `frameRenderer` is called for every exported frame with the oriented source frame at full size, before any resizing,
-  and its source-recording timestamp in seconds: the requested sample time for GIF, or the presentation time clamped
-  to the trim start for MP4. Do not subtract the trim start from that time. The editor passes it as `annotationTime`
+  and its source-recording timestamp in seconds. Do not subtract the trim start or rescale that time.
+  The editor passes it as `annotationTime`
   to `Compositor.render`, with the complete annotations list (redactions included), settings and
   background captured at export start. Annotation ranges are therefore evaluated on the same clock in preview,
   GIF/MP4 export and copy. The renderer must return a constant size (else `encodingFailed`). If it throws, the export
@@ -587,17 +590,20 @@ public enum RecordingExporter {
   on white. **API migration:** existing frame-renderer closures must accept the second argument; ignore it only when
   the rendering does not depend on annotation timing.
 - GIF: `GIFLimits.frameCount(duration:framesPerSecond:)` frames (rounded, at least 1), one every `1/framesPerSecond` s
-  from the start of `range`, rendered, scaled down to `maxWidth` (never up) and written one at a time (memory stays near
-  one frame), looping forever. A range over the limits throws `gifLimitExceeded` and is never truncated; a rate outside
+  of output, rendered, scaled down to `maxWidth` (never up) and written one at a time (memory stays near
+  one frame), looping forever. The last frame ends at the output duration rounded to centiseconds
+  (`GIFLimits.minimumDelayCentiseconds` is 2).
+  Use output seconds for limits, frame counts and size estimates. An over-limit GIF throws `gifLimitExceeded`; a rate outside
   `GIFLimits.frameRates` throws `unsupportedFrameRate`.
-- MP4 without `frameRenderer`: the whole file is passed through (re-encoded if that fails), a trimmed range gets a
-  highest-quality re-encode (a passthrough cut can only start on a keyframe). With one, each frame is decoded, rendered
-  and re-encoded as H.264 at its source timing, without audio; odd sizes get white padding at the right and bottom.
-  With `resamplesStyledFrames`, frames are instead rendered at a fixed cadence (the source's nominal rate kept within
+- MP4 is always silent. At 1× without `frameRenderer` or a source audio track, the whole file is passed through
+  (re-encoded if that fails), a trimmed range gets a highest-quality re-encode (a passthrough cut can only start on
+  a keyframe). Otherwise Glint encodes video only as H.264; odd sizes get white padding at the right and bottom.
+  Static 1× exports keep source timing. With `resamplesStyledFrames` or a faster speed, frames are rendered
+  at a fixed output cadence (the source's nominal rate kept within
   30–60 fps, `RecordingExporter.resampledFrameInterval(nominalFrameRate:)`): the newest source frame is held and
   rendered at each output time, so time-based presentation effects (zoom, click ripples, a drawn pointer) keep moving
-  where a screen capture delivered no new frames. The editor sets it only when such effects are active.
-- Options: `RecordingExportOptions(format:gif:resamplesStyledFrames:)` (the last defaults to `false`); `RecordingFileFormat` `.gif`/`.mp4` (`fileExtension`, `displayName`,
+  where a screen capture delivered no new frames. The editor also sets the flag for timed annotations and moving redactions.
+- Options: `RecordingExportOptions(format:gif:speed:resamplesStyledFrames:)` (the last defaults to `false`); `RecordingFileFormat` `.gif`/`.mp4` (`fileExtension`, `displayName`,
   `utType`); `GIFExportOptions(framesPerSecond:maxWidth:)`; defaults are `.gif`, 15 fps and `.w640`. `GIFMaxWidth`
   `.w480`/`.w640`/`.w720`/`.original` (`pixelCap` 480/640/720/1280; `outputSize(for:)` keeps the aspect ratio).
 - `GIFLimits`: `frameRates` `[10, 15, 20]`, `defaultFrameRate`, `maxDuration` 30 s, `maxFrameCount` 450,
@@ -608,7 +614,7 @@ public enum RecordingExporter {
 - `RecordingTrim(sourceDuration:)`: `start`, `end`, `duration`, `range`, `isFullRange`. `setStart(_:)` and `setEnd(_:)`
   clamp to `0…sourceDuration`, keep the handles at least `shortestDuration` apart (`minimumDuration` 0.2 s, or the whole
   file if shorter) and ignore non-finite values; `setSourceDuration(_:)` adopts the file's duration. To fit a GIF, call
-  `limitDuration(to: GIFLimits.maxDuration(framesPerSecond: fps))`: it shortens from the end, only when asked.
+  `limitDuration(to: speed.sourceDuration(for: GIFLimits.maxDuration(framesPerSecond: fps)))`: it shortens from the end, only when asked.
 - `RecordingExportError` (`LocalizedError`, `Equatable`; each case has a user-facing `errorDescription`):
   `sourceMissing(String)`, `sourceUnreadable(String)`, `invalidRange(start:end:sourceDuration:)`,
   `rangeTooShort(minimum:)`, `unsupportedFrameRate(Int)`, `gifLimitExceeded(GIFLimitIssue)`,
@@ -661,8 +667,11 @@ public enum ProjectStore {
   informational only.
 - **Extension point:** a feature that changes how a project renders adds a string to `ProjectFeatures.supported` and
   returns it from `ProjectFeatures.required(by:)` when a project uses it, so older builds refuse that project instead
-  of rendering it wrongly. `redactionTracks` and `presentation` use this mechanism. Optional fields that older builds can ignore need no
+  of rendering it wrongly. Optional fields that older builds can ignore need no
   feature string; decode them with `decodeIfPresent` and a default.
+- **Output speed:** `RecordingProjectState.options.speed` stores the numeric multiplier. A missing value means 1×;
+  unsupported values fail decoding. Only 2× and 4× require `ProjectFeatures.recordingSpeed` (`"recordingSpeed"`),
+  preventing older builds from silently exporting those projects at 1×. The packaged source is never retimed.
 - **Tracked redactions:** `ProjectFeatures.redactionTracks` (`"redactionTracks"`, never renamed) is required, and so
   written to `manifest.json`, exactly when some annotation in the state (screenshot or recording) has a `track`.
   A project without one does not require the tracking feature. A build that doesn't know the
@@ -680,7 +689,7 @@ public enum ProjectStore {
   in `project.json`, and restores them before the editor's preview and export subscriptions start.
   `ProjectFeatures.presentation` (`"presentation"`, never renamed) is required whenever this value differs from
   `Presentation()`, even for disabled effects or an inert capture: older builds must not silently discard editable
-  data. Projects with neither presentation data nor tracked redactions require no features.
+  data. Normal-speed projects with neither presentation data nor tracked redactions require no features.
 - `write` encodes into a staging folder next to `url` and swaps it in with one replace, so a failure leaves any
   existing project untouched. Image backgrounds and watermarks are re-encoded into `assets/` (the user's file paths are
   never stored); a desktop-wallpaper background stores only the setting. Recordings are copied in, never moved.

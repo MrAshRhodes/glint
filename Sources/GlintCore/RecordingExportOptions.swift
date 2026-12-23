@@ -79,28 +79,46 @@ public struct GIFExportOptions: Codable, Equatable, Sendable {
     }
 }
 
+/// Playback rate baked into the exported file. Trim, annotation and presentation times stay in source seconds.
+public enum RecordingExportSpeed: Int, CaseIterable, Codable, Sendable {
+    case normal = 1, double = 2, quadruple = 4
+
+    /// Length of a source selection after retiming.
+    public func outputDuration(for sourceDuration: TimeInterval) -> TimeInterval {
+        sourceDuration / Double(rawValue)
+    }
+
+    /// Source time traversed in the given output interval, relative to the trim start.
+    public func sourceDuration(for outputDuration: TimeInterval) -> TimeInterval {
+        outputDuration * Double(rawValue)
+    }
+}
+
 public struct RecordingExportOptions: Codable, Equatable, Sendable {
     public var format: RecordingFileFormat
     public var gif: GIFExportOptions
-    /// Styled MP4 only: render at a fixed cadence (holding the latest source frame) instead of once per source frame.
+    public var speed: RecordingExportSpeed
+    /// Ask for a fixed cadence even at normal speed. Faster MP4s always use one to keep frame rates bounded.
     /// Needed for time-varying visuals (such as timed annotations, moving redactions or zooms) because a screen
     /// capture delivers no frames while nothing on screen changes. GIFs are always sampled at their own frame rate.
     public var resamplesStyledFrames: Bool
 
     public init(format: RecordingFileFormat = .gif, gif: GIFExportOptions = GIFExportOptions(),
-                resamplesStyledFrames: Bool = false) {
+                speed: RecordingExportSpeed = .normal, resamplesStyledFrames: Bool = false) {
         self.format = format
         self.gif = gif
+        self.speed = speed
         self.resamplesStyledFrames = resamplesStyledFrames
     }
 
-    private enum CodingKeys: String, CodingKey { case format, gif }
+    private enum CodingKeys: String, CodingKey { case format, gif, speed }
 
     /// Missing keys fall back to the defaults, like `AnnotationStyle`, so later fields can be added compatibly.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(format: try c.decodeIfPresent(RecordingFileFormat.self, forKey: .format) ?? .gif,
-                  gif: try c.decodeIfPresent(GIFExportOptions.self, forKey: .gif) ?? GIFExportOptions())
+                  gif: try c.decodeIfPresent(GIFExportOptions.self, forKey: .gif) ?? GIFExportOptions(),
+                  speed: try c.decodeIfPresent(RecordingExportSpeed.self, forKey: .speed) ?? .normal)
     }
 }
 
@@ -123,6 +141,8 @@ public struct GIFLimitIssue: Equatable, Sendable {
 /// Hard limits that keep GIF exports small and the encoder's memory bounded. Nothing is truncated silently:
 /// a range over the limit is reported as a `GIFLimitIssue` and the export is refused.
 public enum GIFLimits {
+    /// The shortest frame delay the GIF writer allows, including single-frame clips.
+    public static let minimumDelayCentiseconds = 2
     public static let frameRates = [10, 15, 20]
     public static let defaultFrameRate = 15
     public static let maxDuration: TimeInterval = 30
