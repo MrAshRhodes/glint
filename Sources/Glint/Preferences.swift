@@ -674,30 +674,41 @@ private struct OutputTab: View {
     }
 }
 
-/// Keeping copied and dragged screenshots for Reopen Last Image, and how long Output keeps them.
-/// Both settings need Keep history. While it is off they are dimmed and keep their stored choice, and nothing
+/// Keeping copied and dragged screenshots for Reopen Last Image and finished screen recordings for Reopen Last Video,
+/// and how long Output keeps them.
+/// Every setting here needs Keep history. While it is off they are dimmed and keep their stored choice, and nothing
 /// here turns history back on.
 struct OutputRetentionSection: View {
     static let title = "Reopen & cleanup"
     static let sectionID = "retention"
     static let keepTitle = "Keep copied and dragged screenshots for reopening"
-    static let periodTitle = "Keep screenshots in Output for"
+    static let keepRecordingsTitle = "Keep screen recordings for reopening"
+    static let periodTitle = "Keep screenshots and recordings in Output for"
     /// Forever first, then the finite periods from shortest to longest.
     static let periods = OutputRetentionPeriod.allCases
 
     static let keepDetail = "Needs Keep history. Copied and dragged images are saved to Output/ "
         + "for Reopen Last Image, reusing the file Save styled output wrote. "
         + "Raw/ is never touched, whatever Save untouched raw capture is set to."
-    static let periodDetail = "Forever never removes anything. A shorter period moves expired images to the Trash, "
-        + "but only ones Glint saved to Output/ after you opted in. "
+    static let keepRecordingsDetail = "Needs Keep history. Every finished recording is also copied to Output/ for "
+        + "Reopen Last Video, as it was recorded and before any trimming or styling, with its pointer and click data. "
+        + "Recordings are large, so Output grows until they expire. Turning this off stops keeping new ones; "
+        + "recordings already kept stay reopenable until they expire."
+    static let periodDetail = "Forever never removes anything. A shorter period moves expired screenshots and recordings "
+        + "to the Trash, but only ones Glint saved to Output/ after you opted in. "
         + "Existing files, Raw/ and anything you save or export yourself are left alone."
     static let keepPausedDetail = "Needs Keep history, which is off. Nothing is kept for reopening until "
+        + "you turn it on, and Glint never turns it on for you."
+    static let keepRecordingsPausedDetail = "Needs Keep history, which is off. No recording is kept for reopening until "
         + "you turn it on, and Glint never turns it on for you."
     static let periodPausedDetail = "Needs Keep history, which is off. Nothing is removed until you turn it on."
 
     static func isEnabled(_ prefs: AppPreferences) -> Bool { prefs.saveHistory }
     static func keepCaption(_ prefs: AppPreferences) -> String {
         isEnabled(prefs) ? keepDetail : keepPausedDetail
+    }
+    static func keepRecordingsCaption(_ prefs: AppPreferences) -> String {
+        isEnabled(prefs) ? keepRecordingsDetail : keepRecordingsPausedDetail
     }
     static func periodCaption(_ prefs: AppPreferences) -> String {
         isEnabled(prefs) ? periodDetail : periodPausedDetail
@@ -716,6 +727,11 @@ struct OutputRetentionSection: View {
             Toggle(isOn: model.bind(\.keepCopiedImages)) {
                 Text(Self.keepTitle)
                 caption(Self.keepCaption(model.prefs))
+            }
+            .disabled(!enabled)
+            Toggle(isOn: model.bind(\.keepRecordings)) {
+                Text(Self.keepRecordingsTitle)
+                caption(Self.keepRecordingsCaption(model.prefs))
             }
             .disabled(!enabled)
             Picker(selection: model.bind(\.outputRetention)) {

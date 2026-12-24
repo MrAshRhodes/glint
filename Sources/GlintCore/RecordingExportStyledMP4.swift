@@ -34,7 +34,7 @@ extension RecordingExporter {
     }
 
     static func writeStyledMP4(asset: AVAsset, range: ClosedRange<TimeInterval>, to url: URL,
-                               resamples: Bool = false,
+                               speed: RecordingExportSpeed, resamples: Bool,
                                progress: ProgressHandler?, frameRenderer: @escaping FrameRenderer) async throws {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw RecordingExportError.sourceUnreadable("it has no video track.")
@@ -47,15 +47,17 @@ extension RecordingExporter {
         let minimumFrameDuration = try await track.load(.minFrameDuration)
         let frameDuration = minimumFrameDuration.isNumeric && minimumFrameDuration.seconds > 0
             ? minimumFrameDuration : CMTime(value: 1, timescale: 30)
-        let outputInterval: TimeInterval? = resamples
+        // Keep playback rates bounded even when speeding up a high-frame-rate capture.
+        let outputInterval: TimeInterval? = resamples || speed != .normal
             ? resampledFrameInterval(nominalFrameRate: try await track.load(.nominalFrameRate)) : nil
         let start = CMTime(seconds: range.lowerBound, preferredTimescale: 600_000)
         let end = CMTime(seconds: range.upperBound, preferredTimescale: 600_000)
         let duration = end - start
+        let outputDuration = CMTime(seconds: speed.outputDuration(for: duration.seconds), preferredTimescale: 600_000)
         let reader = try AVAssetReader(asset: asset)
-        // Include the frame spanning the trim boundary, then clamp its timestamp to zero. Later frames preserve
-        // their original spacing, and endSession clips the final frame to the exact selected end.
-        reader.timeRange = CMTimeRange(start: max(.zero, start - frameDuration), end: end)
+        // A still screen can hold a frame for seconds. Seeking back by one nominal frame would miss it.
+        let first = track.makeSampleCursor(presentationTimeStamp: start)?.presentationTimeStamp ?? .zero
+        reader.timeRange = CMTimeRange(start: max(.zero, min(first, start)), end: end)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
         ])
@@ -97,20 +99,22 @@ extension RecordingExporter {
                             Thread.sleep(forTimeInterval: 0.002)
                         }
                     }
-                    func emitHeld(before limit: CMTime) throws {
+                    func emitHeld(before sourceLimit: CMTime) throws {
                         guard let held, let outputInterval else { return }
                         while true {
-                            let tickTime = CMTime(seconds: Double(tick) * outputInterval, preferredTimescale: 600_000)
-                            guard tickTime < limit, tickTime < duration else { return }
+                            let seconds = Double(tick) * outputInterval
+                            let tickTime = CMTime(seconds: seconds, preferredTimescale: 600_000)
+                            let offset = CMTime(seconds: speed.sourceDuration(for: seconds), preferredTimescale: 600_000)
+                            guard offset < sourceLimit, tickTime < outputDuration else { return }
                             try cancellation.check()
                             try waitUntilReady()
                             try autoreleasepool {
-                                let rendered = try frameRenderer(held, range.lowerBound + tickTime.seconds)
+                                let rendered = try frameRenderer(held, range.lowerBound + offset.seconds)
                                 try cancellation.check()
                                 try encoder.append(rendered, at: tickTime)
                             }
                             tick += 1
-                            progress?(min(0.99, max(0, tickTime.seconds / duration.seconds)))
+                            progress?(min(0.99, max(0, tickTime.seconds / outputDuration.seconds)))
                         }
                     }
                     while true {
@@ -174,7 +178,7 @@ extension RecordingExporter {
                 guard lastTime != nil else {
                     throw RecordingExportError.encodingFailed("the selected range contains no video frames")
                 }
-                encoder.finish(at: duration)
+                encoder.finish(at: outputDuration)
                 await writer.finishWriting()
                 try Task.checkCancellation()
                 guard writer.status == .completed else {

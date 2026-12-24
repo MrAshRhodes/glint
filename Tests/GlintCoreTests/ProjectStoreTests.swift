@@ -134,7 +134,7 @@ struct ProjectStoreTests {
         settings.autoBalance = false
         let state = RecordingProjectState(settings: settings, annotations: [annotation], trim: trim,
                                           options: RecordingExportOptions(format: .mp4,
-                                                                          gif: GIFExportOptions(framesPerSecond: 20, maxWidth: .w480)),
+                                              gif: GIFExportOptions(framesPerSecond: 20, maxWidth: .w480), speed: .double),
                                           duration: 8, pixelSize: CGSize(width: 160, height: 90))
         let url = s.url("Clip.glint")
 
@@ -142,6 +142,12 @@ struct ProjectStoreTests {
         let opened = try s.read(url)
 
         #expect(opened.state == .recording(state))
+        let manifest = try JSONDecoder().decode(ProjectManifest.self,
+            from: Data(contentsOf: url.appendingPathComponent(ProjectStore.Member.manifest)))
+        #expect(manifest.requiredFeatures == ["recordingSpeed"])
+        #expect(throws: ProjectFormatError.unsupportedFeatures(["recordingSpeed"])) {
+            try manifest.validate(supportedFeatures: [ProjectFeatures.redactionTracks, ProjectFeatures.presentation])
+        }
         guard case .video(let video) = opened.source else {
             Issue.record("Expected a recording project")
             return
@@ -520,6 +526,11 @@ struct ProjectStoreTests {
 
     @Test func exportOptionsDecodeMissingKeysAsDefaults() throws {
         #expect(try JSONDecoder().decode(RecordingExportOptions.self, from: Data("{}".utf8)) == RecordingExportOptions())
+        let legacy = try JSONDecoder().decode(RecordingExportOptions.self, from: Data(#"{"format":"mp4"}"#.utf8))
+        #expect(legacy.speed == .normal)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(RecordingExportOptions.self, from: Data(#"{"speed":3}"#.utf8))
+        }
         let options = RecordingExportOptions(format: .mp4, gif: GIFExportOptions(framesPerSecond: 10, maxWidth: .original))
         #expect(try JSONDecoder().decode(RecordingExportOptions.self, from: JSONEncoder().encode(options)) == options)
         #expect(throws: DecodingError.self) {

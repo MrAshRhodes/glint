@@ -107,6 +107,23 @@ struct RecordingBarTests {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     }
 
+    private func segmentedControls(in view: NSView) -> [NSSegmentedControl] {
+        ((view as? NSSegmentedControl).map { [$0] } ?? []) + view.subviews.flatMap { segmentedControls(in: $0) }
+    }
+
+    // An accessibility press on a segment runs NSSegmentedCell's click tracking, whose event pumping leaves a stop
+    // request on the main run loop that later ends the whole test process. Choosing the segment on the real control
+    // and sending the control's own action drives the same SwiftUI binding without that tracking loop.
+    private func choose(_ label: String, in host: NSView) throws {
+        _ = try node(label, in: host)
+        let match = segmentedControls(in: host).lazy.compactMap { control -> (NSSegmentedControl, Int)? in
+            (0..<control.segmentCount).first { control.label(forSegment: $0) == label }.map { (control, $0) }
+        }.first
+        let (control, segment) = try #require(match, "No segmented control offers \(label)")
+        control.selectedSegment = segment
+        #expect(control.sendAction(control.action, to: control.target), "\(label) must send its action")
+    }
+
     @Test func controlsHaveAccessibleNamesAndStayInsideTheBarInBothAppearances() throws {
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             for width: CGFloat in [660, 940] {
@@ -114,7 +131,8 @@ struct RecordingBarTests {
                     let window = try #require(host.window)
                     let hostFrame = host.convert(host.bounds, to: nil)
                     for label in actionLabels + ["Trim start in seconds", "Trim end in seconds",
-                                                 "Adjust trim start", "Adjust trim end", "Export format",
+                                                 "Adjust trim start", "Adjust trim end", "Output speed",
+                                                 "Output duration", "Export format",
                                                  "Trim start", "Trim end", "Playhead"] {
                         let control = try node(label, in: host)
                         let screen = try #require((control.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue)
@@ -124,6 +142,24 @@ struct RecordingBarTests {
                                 "\(label) at \(frame) overflows the \(width)-point recording bar")
                     }
                 }
+            }
+        }
+    }
+
+    @Test func outputSpeedChangesTheExportNotThePlaybackRange() throws {
+        try withBar(duration: 44) { host, recording, playback, _ in
+            recording.setTrimStart(4)
+            host.layoutSubtreeIfNeeded()
+            #expect(!recording.canExport)
+            for (label, seconds) in [("2×", 20.0), ("4×", 10.0), ("1×", 40.0)] {
+                try choose(label, in: host)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+                host.layoutSubtreeIfNeeded()
+                #expect(recording.outputDuration == seconds)
+                let duration = try node("Output duration", in: host)
+                #expect(duration.value(forKey: "accessibilityValue") as? String == String(format: "%.2f seconds", seconds))
+                #expect(recording.canExport == (seconds <= 30))
+                #expect(recording.trim.range == 4...44 && playback.range == 4...44)
             }
         }
     }
@@ -161,6 +197,7 @@ struct RecordingBarTests {
     @Test func unresolvedTrackedRedactionsWarnAndDisableExport() throws {
         let id = UUID()
         try withBar { host, recording, playback, _ in
+            recording.options.speed = .quadruple
             recording.unresolvedRedactionIntervals = [
                 UnresolvedRedactionInterval(annotationID: id, start: 4, end: 5, reason: .uncertainTracking),
             ]

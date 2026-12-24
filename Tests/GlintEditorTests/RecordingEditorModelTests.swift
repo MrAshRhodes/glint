@@ -29,6 +29,7 @@ struct RecordingEditorModelTests {
 
         #expect(model.trim.range == 0...12 && model.trim.isFullRange)
         #expect(model.options.format == .gif)
+        #expect(model.options.speed == .normal && model.outputDuration == 12)
         #expect(model.options.gif == GIFExportOptions(framesPerSecond: 15, maxWidth: .w640))
         #expect(model.exportState == .idle && model.canExport && model.gifLimitIssue == nil)
     }
@@ -112,12 +113,55 @@ struct RecordingEditorModelTests {
         #expect(model.gifLimitIssue == nil && model.canExport)
     }
 
+    @Test func gifFitAndEstimateUseOutputSecondsWithoutMovingTheStart() throws {
+        let fixture = try RecordingEditorFixture(); defer { fixture.cleanUp() }
+        let model = RecordingEditorModel(recording: try fixture.paperRecording(duration: 100), services: fixture.services())
+        model.setTrimStart(5)
+        model.options.gif.framesPerSecond = 20
+        let estimate = model.estimatedSizeText
+        model.options.speed = .quadruple
+        #expect(model.gifLimitIssue?.duration == 23.75)
+        #expect(model.estimatedSizeText != estimate)
+        #expect(model.trim.range == 5...100)
+        model.fitToGIFLimit()
+        #expect(model.trim.range == 5...95)
+        #expect(model.outputDuration == 22.5 && model.canExport)
+        model.options.speed = .double
+        #expect(!model.canExport)
+        model.options.format = .mp4
+        #expect(model.canExport && model.outputDuration == 45)
+    }
+
+    @Test func changingSpeedRebuildsShareAndDragWithoutDeletingHandedOutFiles() async throws {
+        let fixture = try RecordingEditorFixture(); defer { fixture.cleanUp() }
+        let model = RecordingEditorModel(recording: try await fixture.recording(), services: fixture.services())
+        defer { model.beginShutdown() }
+        model.options.format = .mp4
+        var shared: URL?
+        model.prepareFile { shared = $0 }
+        await model.waitForExport()
+        let first = try #require(shared)
+        #expect(model.prepareFile() == first)
+        model.options.speed = .quadruple
+        #expect(model.statusText == nil)
+        #expect(model.prepareFile() == nil)
+        await model.waitForExport()
+        let second = try #require(model.prepareFile())
+        #expect(first != second)
+        #expect(abs(try await AVURLAsset(url: first).load(.duration).seconds - 2) < 0.005)
+        #expect(abs(try await AVURLAsset(url: second).load(.duration).seconds - 0.5) < 0.005)
+    }
+
     @Test func shortRecordingsAreExportableWhole() throws {
         let fixture = try RecordingEditorFixture(); defer { fixture.cleanUp() }
-        let model = RecordingEditorModel(recording: try fixture.paperRecording(duration: 0.1), services: fixture.services())
+        let model = RecordingEditorModel(recording: try fixture.paperRecording(duration: 0.04), services: fixture.services())
 
         model.setTrimStart(0.05)
-        #expect(model.trim.start == 0 && model.trim.end == 0.1 && model.canExport)
+        #expect(model.trim.start == 0 && model.trim.end == 0.04 && model.canExport)
+        model.options.speed = .quadruple
+        #expect(model.outputDuration == 0.02, "GIF frames have a minimum delay")
+        model.options.format = .mp4
+        #expect(model.outputDuration == 0.01)
     }
 
     // MARK: Source file
@@ -210,6 +254,32 @@ struct RecordingEditorModelTests {
 
         #expect(model.exportState == .done("Saved Export.gif"))
         #expect(CGImageSourceCreateWithURL(destination as CFURL, nil).map(CGImageSourceGetCount) ?? 0 > 1)
+    }
+
+    @Test func savingCannotReplaceTheSourceOrAnAlias() async throws {
+        let fixture = try RecordingEditorFixture(); defer { fixture.cleanUp() }
+        let clip = try await fixture.recording()
+        let original = try Data(contentsOf: clip.url)
+        let model = RecordingEditorModel(recording: clip, services: fixture.services())
+        model.options = RecordingExportOptions(format: .mp4, speed: .quadruple)
+        let alias = fixture.directory.appendingPathComponent("alias.mp4")
+        let link = fixture.directory.appendingPathComponent("link.mp4")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: clip.url)
+        try FileManager.default.linkItem(at: clip.url, to: link)
+
+        for destination in [clip.url, alias, link] {
+            fixture.chosenDestination = destination
+            model.save(in: nil)
+            await model.waitForExport()
+            guard case .failed(let message) = model.exportState else {
+                Issue.record("Saving over the original must be refused")
+                return
+            }
+            #expect(message.contains("original recording"))
+            #expect(try Data(contentsOf: destination) == original)
+            #expect(try Data(contentsOf: clip.url) == original)
+            #expect(fixture.stagingLeftovers.isEmpty)
+        }
     }
 
     // MARK: Failures
@@ -317,6 +387,7 @@ struct RecordingEditorModelTests {
         let fixture = try RecordingEditorFixture(); defer { fixture.cleanUp() }
         let model = RecordingEditorModel(recording: try await fixture.recording(frames: 20, fps: 10), services: fixture.services())
         model.options.format = .mp4
+        model.options.speed = .double
 
         model.copy()
         await model.waitForExport()
@@ -326,6 +397,7 @@ struct RecordingEditorModelTests {
         #expect(Set(item.types) == [.fileURL])
         let path = try #require(item.string(forType: .fileURL).flatMap(URL.init(string:)))
         #expect(path.pathExtension == "mp4" && FileManager.default.fileExists(atPath: path.path))
+        #expect(abs(try await AVURLAsset(url: path).load(.duration).seconds - 1) < 0.005)
     }
 
     // MARK: Progress and cancelling

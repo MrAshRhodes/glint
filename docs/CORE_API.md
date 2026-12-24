@@ -313,7 +313,8 @@ performance guard") says how they are used. Neither type reads the screen.
 
 ## Output retention (`OutputRetention.swift`)
 Opt-in keeping of the composed images a user copied or dragged, plus age-based cleanup of the images Glint itself
-saved to `Output/`. It backs **Reopen Last Image** and **Keep screenshots in Output for**. Nothing is written,
+saved to `Output/`. It backs **Reopen Last Image** and the screenshot side of **Keep screenshots and recordings in
+Output for** (kept recordings have their own index; see Recording retention). Nothing is written,
 tracked or deleted until the user opts in (`AppPreferences.keepCopiedImages`, or a finite
 `AppPreferences.outputRetention`), and everything is paused while `saveHistory` is off; history is never switched
 back on. The Output folder is `prefs.outputPaths.outputDirectory`, read on every call, so a changed history folder
@@ -409,9 +410,132 @@ public final class OutputActiveFiles: @unchecked Sendable {
   it. `begin` waits briefly if `cleanUp()` is moving that very file to the Trash at that moment, so check that the
   file still exists after calling it.
 
+## Recording retention (`RecordingRetention.swift`)
+Opt-in keeping of finished screen recordings, the recording counterpart of Output retention. It backs **Reopen Last
+Video**. Kept clips go to the Output folder and expire under the same `AppPreferences.outputRetention` period as kept
+screenshots. Nothing is written, tracked or deleted until the user opts in (`AppPreferences.keepRecordings`, off by
+default and independent of `keepCopiedImages`), and everything is paused while `saveHistory` is off; history is never
+switched back on. The Output folder is `prefs.outputPaths.outputDirectory`, read on every call.
+```swift
+public struct RetainedRecording: Equatable, Sendable {
+    public let url: URL               // a clip directly in the current Output folder
+    public let date: Date             // when it was kept; cleanup ages it from here
+    public let duration: TimeInterval
+    public let pixelSize: CGSize
+    public let hasPointerData: Bool   // a pointer/click sidecar was kept with it
+}
+public enum RecordingRetentionError: Error, Equatable, LocalizedError {
+    case disabled, writeFailed(String), nothingKept, unavailable(String), copyFailed(String)
+}
+public final class RecordingRetention: @unchecked Sendable {   // every method is thread-safe
+    public init(preferences: AppPreferences, now: @escaping @Sendable () -> Date = { Date() },
+                moveToTrash: @escaping @Sendable (URL) throws -> Void = { try OutputRetention.moveToSystemTrash($0) },
+                activeFiles: OutputActiveFiles = .shared,
+                workingDirectory: URL = FileManager.default.temporaryDirectory)
+    public var retainsRecordings: Bool   // saveHistory && keepRecordings
+    public var cleansUp: Bool            // saveHistory && outputRetention != .forever
+    public func retain(_ video: RecordedVideo) throws -> RetainedRecording
+    public func latest() -> RetainedRecording?
+    public func discard(_ url: URL)
+    public func reopen() async throws -> RecordedVideo
+    public func cleanUp() -> OutputCleanupReport
+}
+extension OutputPaths { public func recordingURL(date: Date = Date()) -> URL? }   // unused `.mp4` name in Output/
+```
+- Calls hit the disk (and `retain` copies a file), so make them off the main thread. The Glint app queues `retain`
+  right after a recording finishes and opens the editor once it is done, whatever the outcome.
+- `retain(_:)` copies the finished clip (`RecordedVideo.url`, resolving a symlink first) into `Output/` and tracks it;
+  the clip itself is left for the editor to own. What is kept is the original recording, before any trimming or
+  styling, plus its `PresentationCapture` (pointer path and clicks) in a hidden sidecar. The copy is staged outside
+  the lock, not in `Output/`, in a folder the system makes for that one call on the Output folder's volume
+  (`FileManager.url(for: .itemReplacementDirectory, appropriateFor:)`), which the call removes however it ends. It is
+  then checked again under the lock and moved into place without ever replacing a file; a failure removes everything
+  it wrote. No file is ever deleted because its name looks like something Glint made. It throws `.disabled` unless
+  `retainsRecordings`, checked again just before the file is put in place, so turning keeping off, turning history off
+  or moving the Output folder while the copy is running keeps nothing. `.writeFailed` carries the reason when it
+  cannot be stored.
+- `latest()` returns the newest tracked recording that still exists as a regular, non-symlink file directly in the
+  current Output folder, after taking back any recording that was put back from the Trash (see below), and drops
+  entries whose file is gone (their pointer data goes to the Trash). It is not gated by
+  `retainsRecordings`, so recordings kept earlier stay reopenable after keeping is turned off; it returns nil while
+  history is off. `discard(_:)` stops tracking a recording: the recording is left alone and its pointer data goes to
+  the Trash.
+- `reopen()` marks the newest kept recording in use (`OutputActiveFiles`, so cleanup cannot trash it mid-copy), makes
+  a private working copy in `workingDirectory` (a clone on APFS), measures that copy and returns a `RecordedVideo`
+  with `deletesFileOnClose: true`: the editor owns the copy and deletes it when it closes, and the kept original is
+  never opened, changed or deleted. The pointer data comes back only if the kept file is still exactly what Glint
+  wrote (size, modification date and pixel size); otherwise it opens as the video it is now, without it. Throws
+  `.nothingKept`; `.unavailable` when the file is missing or is not a playable video (it is then untracked, never
+  deleted); `.copyFailed` when the copy could not be made (the recording stays tracked).
+- `cleanUp()` has the same rules as `OutputRetention.cleanUp()` and returns the same `OutputCleanupReport`. It moves
+  expired entries (`date < now - days`) to the Trash, each together with its pointer data, and only considers tracked
+  regular files directly in the current Output folder: never screenshots, `Raw/`, manual saves or exports, untracked or
+  pre-existing files. A file in use is skipped, one that changed since it was kept is untracked, not deleted, and one
+  that cannot be trashed stays tracked and is listed in `failures`. The file's device and inode are noted when cleanup
+  first looks at it, and its size, modification date and identity are checked again inside the
+  `OutputActiveFiles.removeUnlessActive` step that moves it to the Trash, so a file that was swapped for another one
+  in between (an export that replaced it, say) is left alone and untracked, never trashed. A clip that did go to the
+  Trash is remembered there (below), and its pointer data follows it at the end of the pass: data that cannot be moved
+  stays in `Output/` under its hidden name, is listed in `failures` and is tried again at every pass.
+  What is to be remembered is saved before a file moves (write-ahead), so a failure after the move cannot lose it: if
+  the index cannot be saved, the clip is not moved and is listed in `failures`; if the Trash then refuses the clip, the
+  index goes back to what it was (a failure to save that is listed too, and the clip is taken back from its files at
+  the next look).
+- Nothing Glint kept is deleted outright. The pointer data of a recording that leaves the index is renamed
+  `<clip name> pointer data.json`, so that it can be found next to the clip in the Trash, and moved there. If it cannot
+  be moved it goes back where it was. For a recording that is gone or changed, cleanup and `latest()` then keep the
+  entry, so the next pass tries again (cleanup lists it in `failures`); `discard(_:)` stops tracking regardless.
+- **Putting a recording back from the Trash.** When cleanup moves an unchanged expired clip to the Trash, its entry is
+  replaced by a remembered recording in the index's `trashed` list: the entry as it was kept, the device and inode of
+  the clip and of its pointer data, the name the pointer data has in the Trash (`trashedAs`), and when it went.
+  `trashedAs` is saved before the pointer data is renamed and moved, and is nil only while that has not started or was
+  rolled back after the Trash refused it, with the data back under its hidden name. While the recording is in the
+  Trash its pointer record is never cleared because the data is not found under its hidden name (it may be in the
+  Trash under the saved name), and pointer data whose name cannot be saved stays where it is and is listed in
+  `failures`. A move to the Trash and back, which is what Finder's Put Back does on one volume,
+  is a rename, so the files keep their identity (checked against the real `FileManager.trashItem`). `latest()`,
+  `reopen()` and the end of a cleanup pass take a recording back (`adoptRestored`, under the lock) only when the file
+  at the clip's name is a regular file with the recorded size, modification date and identity, and its pointer data, if
+  it had any, is back with its recorded identity, either under its hidden name or under `trashedAs`, from where it is
+  renamed to the hidden name. A clip put back alone waits for its pointer data, and the other way round. A copy, a file
+  with the same name, size and date but another identity, and anything else is never taken for it and is left alone;
+  nothing is deleted or enrolled that was not Glint's. A recording taken back is tracked as if it had just been kept:
+  its date is now, so its expiry starts over, and a pointer track and clicks that were kept come back with it
+  (`reopen()` returns them in `RecordedVideo.presentation`). Of several taken back at once, the newest recording is the
+  one `latest()` returns. Only the newest `RecordingRetention.maxTrashed` (100) are remembered, apart from those whose
+  pointer data is still waiting to go to the Trash; the Trash itself is never touched. A recording that was gone,
+  changed or swapped, and one that was discarded, leaves nothing to put back.
+- `isKeptRecording(at:)` (internal) says whether a URL is, or is another way to reach, a kept recording: the same path
+  through a symlink or a folder alias, the name in another case on a case-insensitive volume, a hard link in the
+  same folder, or the name of an entry whose file is gone. It reads the index in the folder the path really leads to,
+  under the index lock, so it needs no preferences and holds wherever the Output folder is. A clip that was put back
+  from the Trash counts from the moment it is back, before Glint takes it back: the file under the clip's name is
+  recognised by the device and inode recorded for it (so one that was changed since is still protected), and so are
+  the ways to reach it above. The name of a clip that is still in the Trash, a copy of it and another file under its
+  name are not a kept recording, and an export may take that name. (A hard link made in
+  another folder is not detected; replacing it only replaces that link, never the kept file.)
+  `RecordingExportFiles.makeStagingDirectory(forDestination:)` and `commit(_:to:fileManager:activeFiles:)` use it to
+  refuse such a destination with `RecordingExportError.writeFailed`, so Save As can never replace a kept recording.
+  `commit` holds a claim on its destination in `OutputActiveFiles` while it checks and writes: cleanup that is moving
+  that file to the Trash finishes first, and cleanup leaves a file alone while an export is going in. It also checks
+  and writes inside `RecordingRetention.performUnlessKept(at:_:)`, which holds the index lock from the check to the
+  end of the write, so a recording that is being kept (`retain` takes the same lock to put its clip in place) cannot
+  take the destination in between: either the export wins the name and the recording gets the next free one, or the
+  recording was there first and the export is refused.
+- The index is the hidden `.glint-recording-index.json` in the Output folder (a `version`, `entries` with an `id`,
+  `fileName`, `date`, `duration`, `width`, `height`, `size`, `modified` and `hasPresentation`, and `trashed`, the
+  remembered recordings above); pointer data lives in
+  `.glint-recording-presentation-<id>.json`. An unfinished copy exists only in the system's staging folder described
+  above, never in `Output/`. It is separate from `.glint-output-index.json`, so neither
+  feature can reopen or remove the other's files. An entry whose name is not a plain `.mp4` file name, or whose
+  measurements could not be opened, is dropped on read, and so is a remembered recording whose names could point
+  anywhere but at a clip or at pointer data next to it. One damaged entry never hides the others, and a damaged
+  `trashed` list never hides the kept recordings. A missing,
+  corrupt, oversized or newer-versioned index reads as empty and never causes a deletion.
+
 ## Recording
 Recording model, GIF/MP4 exporter, and file and clipboard helpers. GlintCapture hands over a `RecordedVideo`;
-the recording editor trims and exports it. `RecordingTrim`, `RecordingExportOptions`, `GIFExportOptions`,
+the recording editor trims and exports it. `RecordingTrim`, `RecordingExportOptions`, `RecordingExportSpeed`, `GIFExportOptions`,
 `RecordingFileFormat` and `GIFMaxWidth` are `Codable` so projects can store them (see Projects), as are the presentation
 types below. The exporter, file and clipboard types are not.
 Shortcut: `HotkeyAction.recordScreen` (see Preferences).
@@ -426,7 +550,8 @@ public enum RecordingExporter {
 ```
 - `RecordedVideo(url:duration:pixelSize:deletesFileOnClose:presentation:)`: by default `url` is a unique temporary `.mp4` that the
   recording editor owns and deletes when it closes (a reopened project's clip is its private snapshot copy, so it is
-  deleted too); pass `deletesFileOnClose: false` for a file someone else owns; `duration` is in seconds, as the capture layer measured it.
+  deleted too, and so is the private copy Reopen Last Video opens from a kept recording; see Recording retention);
+  pass `deletesFileOnClose: false` for a file someone else owns; `duration` is in seconds, as the capture layer measured it.
   `presentation` is the pointer data recorded alongside (or `nil`). `RecordingPhase` (for menu and
   status text): `.idle`, `.selecting`, `.ready`, `.countdown(Int)` (seconds left), `.recording`, `.finishing`.
 - Presentation (all `Codable, Equatable, Sendable`; every field decodes with a default when missing, so older or
@@ -452,9 +577,12 @@ public enum RecordingExporter {
   0.2 s (the whole file if shorter), and clamps an end up to 0.1 s past the duration. `readableDuration(of:)` gives an
   `AVAsset`'s duration (`sourceUnreadable` if it isn't a playable video). `progress` gets 0…1 off the main thread,
   ending with 1. Cancelling the surrounding `Task` deletes the partial file and throws `CancellationError`.
+- `RecordingExportSpeed`: `.normal` (1×, default), `.double` (2×) or `.quadruple` (4×).
+  `speed.outputDuration(for: trim.duration)` divides the selection length by the rate. Output time `t` maps to
+  `trim.start + speed.sourceDuration(for: t)`. The selection, playback and redaction review gate stay in source seconds.
 - `frameRenderer` is called for every exported frame with the oriented source frame at full size, before any resizing,
-  and its source-recording timestamp in seconds: the requested sample time for GIF, or the presentation time clamped
-  to the trim start for MP4. Do not subtract the trim start from that time. The editor passes it as `annotationTime`
+  and its source-recording timestamp in seconds. Do not subtract the trim start or rescale that time.
+  The editor passes it as `annotationTime`
   to `Compositor.render`, with the complete annotations list (redactions included), settings and
   background captured at export start. Annotation ranges are therefore evaluated on the same clock in preview,
   GIF/MP4 export and copy. The renderer must return a constant size (else `encodingFailed`). If it throws, the export
@@ -462,17 +590,20 @@ public enum RecordingExporter {
   on white. **API migration:** existing frame-renderer closures must accept the second argument; ignore it only when
   the rendering does not depend on annotation timing.
 - GIF: `GIFLimits.frameCount(duration:framesPerSecond:)` frames (rounded, at least 1), one every `1/framesPerSecond` s
-  from the start of `range`, rendered, scaled down to `maxWidth` (never up) and written one at a time (memory stays near
-  one frame), looping forever. A range over the limits throws `gifLimitExceeded` and is never truncated; a rate outside
+  of output, rendered, scaled down to `maxWidth` (never up) and written one at a time (memory stays near
+  one frame), looping forever. The last frame ends at the output duration rounded to centiseconds
+  (`GIFLimits.minimumDelayCentiseconds` is 2).
+  Use output seconds for limits, frame counts and size estimates. An over-limit GIF throws `gifLimitExceeded`; a rate outside
   `GIFLimits.frameRates` throws `unsupportedFrameRate`.
-- MP4 without `frameRenderer`: the whole file is passed through (re-encoded if that fails), a trimmed range gets a
-  highest-quality re-encode (a passthrough cut can only start on a keyframe). With one, each frame is decoded, rendered
-  and re-encoded as H.264 at its source timing, without audio; odd sizes get white padding at the right and bottom.
-  With `resamplesStyledFrames`, frames are instead rendered at a fixed cadence (the source's nominal rate kept within
+- MP4 is always silent. At 1× without `frameRenderer` or a source audio track, the whole file is passed through
+  (re-encoded if that fails), a trimmed range gets a highest-quality re-encode (a passthrough cut can only start on
+  a keyframe). Otherwise Glint encodes video only as H.264; odd sizes get white padding at the right and bottom.
+  Static 1× exports keep source timing. With `resamplesStyledFrames` or a faster speed, frames are rendered
+  at a fixed output cadence (the source's nominal rate kept within
   30–60 fps, `RecordingExporter.resampledFrameInterval(nominalFrameRate:)`): the newest source frame is held and
   rendered at each output time, so time-based presentation effects (zoom, click ripples, a drawn pointer) keep moving
-  where a screen capture delivered no new frames. The editor sets it only when such effects are active.
-- Options: `RecordingExportOptions(format:gif:resamplesStyledFrames:)` (the last defaults to `false`); `RecordingFileFormat` `.gif`/`.mp4` (`fileExtension`, `displayName`,
+  where a screen capture delivered no new frames. The editor also sets the flag for timed annotations and moving redactions.
+- Options: `RecordingExportOptions(format:gif:speed:resamplesStyledFrames:)` (the last defaults to `false`); `RecordingFileFormat` `.gif`/`.mp4` (`fileExtension`, `displayName`,
   `utType`); `GIFExportOptions(framesPerSecond:maxWidth:)`; defaults are `.gif`, 15 fps and `.w640`. `GIFMaxWidth`
   `.w480`/`.w640`/`.w720`/`.original` (`pixelCap` 480/640/720/1280; `outputSize(for:)` keeps the aspect ratio).
 - `GIFLimits`: `frameRates` `[10, 15, 20]`, `defaultFrameRate`, `maxDuration` 30 s, `maxFrameCount` 450,
@@ -483,7 +614,7 @@ public enum RecordingExporter {
 - `RecordingTrim(sourceDuration:)`: `start`, `end`, `duration`, `range`, `isFullRange`. `setStart(_:)` and `setEnd(_:)`
   clamp to `0…sourceDuration`, keep the handles at least `shortestDuration` apart (`minimumDuration` 0.2 s, or the whole
   file if shorter) and ignore non-finite values; `setSourceDuration(_:)` adopts the file's duration. To fit a GIF, call
-  `limitDuration(to: GIFLimits.maxDuration(framesPerSecond: fps))`: it shortens from the end, only when asked.
+  `limitDuration(to: speed.sourceDuration(for: GIFLimits.maxDuration(framesPerSecond: fps)))`: it shortens from the end, only when asked.
 - `RecordingExportError` (`LocalizedError`, `Equatable`; each case has a user-facing `errorDescription`):
   `sourceMissing(String)`, `sourceUnreadable(String)`, `invalidRange(start:end:sourceDuration:)`,
   `rangeTooShort(minimum:)`, `unsupportedFrameRate(Int)`, `gifLimitExceeded(GIFLimitIssue)`,
@@ -491,8 +622,11 @@ public enum RecordingExporter {
   `pasteboardWriteFailed`.
 - `RecordingExportFiles`: `defaultFileName(format:date:timeZone:)` gives `Glint Recording 2026-11-05 at 14.29.16.gif`;
   `makeStagingDirectory(forDestination:)` makes a fresh empty folder, on the destination's volume when possible, that
-  the caller removes; `commit(_:to:)` creates missing folders and replaces an existing file in one step, so a failure
-  never leaves a half-written destination (no `-2` renaming: confirm overwrites yourself). To save: stage,
+  the caller removes; `commit(_:to:fileManager:activeFiles:)` creates missing folders and replaces an existing file in
+  one step, so a failure never leaves a half-written destination (no `-2` renaming: confirm overwrites yourself). Both
+  refuse a destination that is, or reaches, a recording kept for Reopen Last Video with `writeFailed` (see Recording
+  retention); `commit` makes that check and the write one step under the lock that guards the kept recordings, and
+  holds a claim on its destination in `OutputActiveFiles` while it writes. To save: stage,
   `export(…, outputDirectory: staging)`, `commit`, remove the staging folder.
 - `RecordingPasteboard.copy(_:format:to:directory:now:)` moves the exported file into a new subfolder of `directory`
   (default `defaultDirectory`, `Caches/Glint/Clipboard/Recordings`), puts it on the pasteboard (default `.general`) and
@@ -533,8 +667,11 @@ public enum ProjectStore {
   informational only.
 - **Extension point:** a feature that changes how a project renders adds a string to `ProjectFeatures.supported` and
   returns it from `ProjectFeatures.required(by:)` when a project uses it, so older builds refuse that project instead
-  of rendering it wrongly. `redactionTracks` and `presentation` use this mechanism. Optional fields that older builds can ignore need no
+  of rendering it wrongly. Optional fields that older builds can ignore need no
   feature string; decode them with `decodeIfPresent` and a default.
+- **Output speed:** `RecordingProjectState.options.speed` stores the numeric multiplier. A missing value means 1×;
+  unsupported values fail decoding. Only 2× and 4× require `ProjectFeatures.recordingSpeed` (`"recordingSpeed"`),
+  preventing older builds from silently exporting those projects at 1×. The packaged source is never retimed.
 - **Tracked redactions:** `ProjectFeatures.redactionTracks` (`"redactionTracks"`, never renamed) is required, and so
   written to `manifest.json`, exactly when some annotation in the state (screenshot or recording) has a `track`.
   A project without one does not require the tracking feature. A build that doesn't know the
@@ -552,7 +689,7 @@ public enum ProjectStore {
   in `project.json`, and restores them before the editor's preview and export subscriptions start.
   `ProjectFeatures.presentation` (`"presentation"`, never renamed) is required whenever this value differs from
   `Presentation()`, even for disabled effects or an inert capture: older builds must not silently discard editable
-  data. Projects with neither presentation data nor tracked redactions require no features.
+  data. Normal-speed projects with neither presentation data nor tracked redactions require no features.
 - `write` encodes into a staging folder next to `url` and swaps it in with one replace, so a failure leaves any
   existing project untouched. Image backgrounds and watermarks are re-encoded into `assets/` (the user's file paths are
   never stored); a desktop-wallpaper background stores only the setting. Recordings are copied in, never moved.
@@ -579,10 +716,13 @@ public enum ProjectStore {
 the editor and in automatic export, start from `lastRenderSettings` instead of the default preset; until set, on
 unless `defaultPresetName` is set),
 `keepCopiedImages` (opt-in, off by default: keep copied and dragged composed images for Reopen Last Image; key
-`glint.keepCopiedImages`), `outputRetention` (`OutputRetentionPeriod`, `.forever` by default; stored as a day count
-under `glint.outputRetentionDays`, where an unknown or negative value reads as `.forever`; see Output retention),
+`glint.keepCopiedImages`), `keepRecordings` (opt-in, off by default and independent of `keepCopiedImages`: keep the
+original clip of every finished recording for Reopen Last Video; key `glint.keepRecordings`; see Recording
+retention), `outputRetention` (`OutputRetentionPeriod`, `.forever` by default and shared by kept screenshots and
+recordings; stored as a day count under `glint.outputRetentionDays`, where an unknown or negative value reads as
+`.forever`; see Output retention),
 `annotationColor`, `redactColor`;
-`AppPreferences.Key`, `resetToDefaults()` (which also restores `keepCopiedImages` and `outputRetention`).
+`AppPreferences.Key`, `resetToDefaults()` (which also restores `keepCopiedImages`, `keepRecordings` and `outputRetention`).
 The `AppPreferences.redactStyle` property has been removed. The legacy `glint.redactStyle` key is ignored
 by editing and automatic redaction, and is still cleared by `resetToDefaults()`. Manual redaction mode is not persisted.
 `KeyCombo(keyCode, modifiers: KeyModifiers)` with `.displayString`, `.carbonModifiers`; `HotkeyAction`

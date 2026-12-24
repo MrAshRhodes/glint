@@ -170,7 +170,7 @@ struct ProjectEditorTests {
         var trim = RecordingTrim(sourceDuration: clip.duration)
         trim.setStart(0.4)
         trim.setEnd(1.5)
-        let options = RecordingExportOptions(format: .mp4)
+        let options = RecordingExportOptions(format: .mp4, speed: .quadruple)
         let click = ClickEvent(time: 0.6, position: CGPoint(x: 40, y: 30))
         let presentation = Presentation(
             capture: PresentationCapture(

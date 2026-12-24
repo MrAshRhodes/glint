@@ -158,6 +158,15 @@ struct TrackedRedactionExportTests {
 
     @Test(arguments: [RecordingFileFormat.gif, .mp4], [false, true])
     func everyExportedFrameOfAMovingSquareIsCovered(format: RecordingFileFormat, sparse: Bool) async throws {
+        try await checkCoveredFrames(format: format, sparse: sparse, speed: .normal)
+    }
+
+    @Test(arguments: [RecordingFileFormat.gif, .mp4])
+    func movingRedactionFollowsAcceleratedFootage(format: RecordingFileFormat) async throws {
+        try await checkCoveredFrames(format: format, sparse: true, speed: .quadruple)
+    }
+
+    private func checkCoveredFrames(format: RecordingFileFormat, sparse: Bool, speed: RecordingExportSpeed) async throws {
         let fixture = try RecordingExportFixture(); defer { fixture.cleanUp() }
         let source = fixture.directory.appendingPathComponent("moving.mp4")
         try await MovingSquareVideo.write(to: source)
@@ -170,7 +179,7 @@ struct TrackedRedactionExportTests {
         let times = ProgressLog()
         let output = try await RecordingExporter.export(
             source: source, range: 0.1...2.9,
-            options: RecordingExportOptions(format: format, gif: GIFExportOptions(framesPerSecond: 10)),
+            options: RecordingExportOptions(format: format, gif: GIFExportOptions(framesPerSecond: 10), speed: speed),
             outputDirectory: fixture.outputDirectory,
             frameRenderer: { frame, time in
                 times.record(time)
@@ -179,7 +188,7 @@ struct TrackedRedactionExportTests {
             })
         let frames = try await decodedFrames(output, format: format)
         #expect(frames.count == times.all.count)
-        #expect(frames.count > 20)
+        #expect(frames.count > (speed == .normal ? 20 : 5))
         for (index, frame) in frames.enumerated() {
             let pixels = try #require(PixelBuffer(frame))
             var exposed = 0, covered = 0

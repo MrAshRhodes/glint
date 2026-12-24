@@ -1181,10 +1181,10 @@ struct ReopenLastImageTests {
         delegate.pipeline = f.pipeline
         let file = NSMenu(title: "File")
         delegate.populateFileMenu(file)
-        #expect(file.items.map(\.title) == ["Open Image…", "Reopen Last Image", "Save as Project…", "Close"])
+        #expect(file.items.map(\.title) == ["Open Image…", "Reopen Last Image", "Reopen Last Video", "Save as Project…", "Close"])
         let reopen = file.items[1]
         #expect(reopen.target === delegate && reopen.action != nil && reopen.keyEquivalent.isEmpty)
-        let saveProject = file.items[2]
+        let saveProject = file.items[3]
         #expect(saveProject.target == nil && saveProject.action == #selector(EditorWindowController.saveAsProject(_:)))
         #expect(saveProject.keyEquivalent == "s" && saveProject.keyEquivalentModifierMask == [.command, .option])
         let keys = file.items.filter { !$0.keyEquivalent.isEmpty }

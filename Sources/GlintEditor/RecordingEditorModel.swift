@@ -104,10 +104,16 @@ final class RecordingEditorModel: ObservableObject {
         return false
     }
 
+    var outputDuration: TimeInterval {
+        let seconds = options.speed.outputDuration(for: trim.duration)
+        guard options.format == .gif, seconds > 0 else { return seconds }
+        return max(seconds, Double(GIFLimits.minimumDelayCentiseconds) / 100)
+    }
+
     /// Present when the chosen range can't be exported as a GIF; never truncated silently.
     var gifLimitIssue: GIFLimitIssue? {
         guard options.format == .gif else { return nil }
-        return GIFLimits.issue(duration: trim.duration, options: options.gif)
+        return GIFLimits.issue(duration: outputDuration, options: options.gif)
     }
 
     /// Unresolved tracked-redaction intervals that reach the exported range.
@@ -142,7 +148,8 @@ final class RecordingEditorModel: ObservableObject {
     /// A rough file size for GIFs; MP4 sizes depend too much on the content to estimate.
     var estimatedSizeText: String? {
         guard options.format == .gif else { return nil }
-        let bytes = GIFLimits.estimatedByteCount(duration: trim.duration, options: options.gif, sourceSize: styledPixelSize ?? recording.pixelSize)
+        let bytes = GIFLimits.estimatedByteCount(duration: outputDuration, options: options.gif,
+                                                sourceSize: styledPixelSize ?? recording.pixelSize)
         return "about " + ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }
 
@@ -168,10 +175,11 @@ final class RecordingEditorModel: ObservableObject {
         trim.setEnd(seconds)
     }
 
-    /// Shortens the end of the range to the longest a GIF can be at the chosen frame rate.
+    /// Convert the GIF's output limit back to source seconds before moving the end handle.
     func fitToGIFLimit() {
         guard !isExporting else { return }
-        trim.limitDuration(to: GIFLimits.maxDuration(framesPerSecond: options.gif.framesPerSecond))
+        let limit = GIFLimits.maxDuration(framesPerSecond: options.gif.framesPerSecond)
+        trim.limitDuration(to: options.speed.sourceDuration(for: limit))
     }
 
     /// Aligns the trim range with the duration the file really has, which can differ slightly from the one the
@@ -221,6 +229,7 @@ final class RecordingEditorModel: ObservableObject {
 
     func invalidatePreparedFile() {
         preparationRevision += 1
+        if preparedURL != nil, lastAction == .prepare, case .done = exportState { exportState = .idle }
         preparedURL = nil
         // Keep already handed-out files alive for drag destinations and sharing services until the window closes.
     }
@@ -276,7 +285,12 @@ final class RecordingEditorModel: ObservableObject {
         defer { if let staging { services.removeItem(staging) } }
         do {
             var destination: URL?
-            if case .save(let url) = action { destination = url }
+            if case .save(let url) = action {
+                if try isOriginalRecording(url) {
+                    return .failed("Choose another name or location to keep the original recording.")
+                }
+                destination = url
+            }
             let directory = try services.makeStagingDirectory(destination)
             staging = directory
             let exported = try await services.export(recording.url, range, options, directory, { [weak self] fraction in
@@ -308,6 +322,17 @@ final class RecordingEditorModel: ObservableObject {
         } catch {
             return .failed(error.localizedDescription)
         }
+    }
+
+    private func isOriginalRecording(_ destination: URL) throws -> Bool {
+        let source = recording.url.resolvingSymlinksInPath()
+        let target = destination.resolvingSymlinksInPath()
+        if source.standardizedFileURL == target.standardizedFileURL { return true }
+        guard FileManager.default.fileExists(atPath: target.path) else { return false }
+        // Case variants and hard links can refer to the same file through different paths.
+        let sourceID = try source.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        let targetID = try target.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+        return sourceID?.isEqual(targetID) == true
     }
 
     private func noteProgress(_ fraction: Double) {
